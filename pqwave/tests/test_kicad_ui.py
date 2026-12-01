@@ -5,7 +5,6 @@ disconnected), the status line, the ``connect_clicked`` signal, and the
 Cross-Probe actions in the KiCad Bridge submenu.
 """
 
-from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import QMainWindow, QMenu
 
 from pqwave.bridge.kicad.control_bar import KiCadControlBar

@@ -1,8 +1,9 @@
 # KiCad Eeschema IPC Integration — Lessons Learned
 
-> Reference for re-integrating when KiCad upstream implements Eeschema
-> selection/annotation handlers.  Based on pqwave v0.3.2+ with KiCad 10.99
-> (local build, June 2026).
+> How the pqwave KiCad bridge talks to Eeschema over the KiCad IPC API, and
+> the traps found along the way.  Based on pqwave with KiCad 10.99 (local
+> source build, December 2026).  KiCad 10.99 registers the Eeschema selection
+> and cross-probe handlers upstream — no patched KiCad is required.
 
 ## 1. Architecture Overview
 
@@ -21,22 +22,43 @@
 
 ## 2. C++ Handler Implementation (KiCad Side)
 
-### 2.1 Handler Registration
+### 2.1 Handler Registration (10.99)
 
-Handlers are registered in the `API_HANDLER_SCH` constructor via template method
-`registerHandler<RequestType, ResponseType>(&Handler::method)`.
+KiCad 10.99 registers the selection and cross-probe handlers in the
+`API_HANDLER_SCH` constructor via the template method
+`registerHandler<RequestType, ResponseType>(&Handler::method)`:
 
 ```cpp
 // eeschema/api/api_handler_sch.cpp — constructor
 registerHandler<GetSelection, SelectionResponse>(
-    &API_HANDLER_SCH::handleGetSelection);
+    &API_HANDLER_SCH::handleGetSelection);        // read current selection
 registerHandler<ClearSelection, Empty>(
-    &API_HANDLER_SCH::handleClearSelection);
+    &API_HANDLER_SCH::handleClearSelection);      // clear selection
 registerHandler<AddToSelection, SelectionResponse>(
-    &API_HANDLER_SCH::handleAddToSelection);
-registerHandler<GetBoundingBox, GetBoundingBoxResponse>(
-    &API_HANDLER_SCH::handleGetBoundingBox);
+    &API_HANDLER_SCH::handleAddToSelection);      // extend selection
+registerHandler<HighlightNets, HighlightNetsResponse>(
+    &API_HANDLER_SCH::handleHighlightNets);       // net cross-probe
+registerHandler<SyncSelection, SyncSelectionResponse>(
+    &API_HANDLER_SCH::handleSyncSelection);       // part/pin cross-probe
+registerHandler<FocusOnItems, Empty>(
+    &API_HANDLER_SCH::handleFocusOnItems);        // zoom to selection
 ```
+
+`HighlightNets`, `SyncSelection`, `GetSelection`, `ClearSelection`,
+`AddToSelection` and `FocusOnItems` exist in the stock 10.99 tree.  The bridge
+uses `HighlightNets` and `SyncSelection` for cross-probe and `GetItems` /
+`GetItemsById` for annotation placement.
+
+**Verified live** (2026-12-01, `bridge.kicad_sch` open in Eeschema 10.99):
+
+- `HighlightNets(net_name=["AC_N"])` → `CPS_OK`;
+- `SyncSelection` with a footprint reference (`D3`) → one selected symbol;
+- `SyncSelection` with a pad reference/number → two items selected;
+- an empty `SyncSelection` cleared the selection.
+
+`pqwave/tests/test_kicad_live.py` re-checks the same behaviour end to end
+(including whether an empty `HighlightNets` clears the net highlight, which
+the 2026-12-01 checks did not cover).
 
 **Important:** The `API_HANDLER_SCH` constructor MUST finish completely. If any handler
 registration between existing and new handlers throws (unlikely, but ensure
@@ -174,15 +196,18 @@ be available depending on the protobuf generation settings.
 
 ### 3.5 Socket Path and Multiple Processes
 
-- Main `kicad` process: `/tmp/kicad/api.sock`
-- Standalone `eeschema` process: `/tmp/kicad/api-<PID>.sock` (falls back when `api.sock` is locked)
+- First KiCad process: `/tmp/kicad/api.sock`
+- Second and later instances: `/tmp/kicad/api-<PID>.sock`
 
-When both `kicad` and `eeschema` run as separate processes, the Eeschema
-handlers are on `api-<PID>.sock`, NOT on `api.sock`. pqwave's default
-connection to `/tmp/kicad/api.sock` will NOT find schematic handlers.
+The API server is per-process, so a standalone `eeschema` started alongside
+the `kicad` project manager gets a PID-suffixed socket.  Its schematic
+handlers are therefore **not** on `api.sock`.
 
-**Fix:** Detect the Eeschema-specific socket, or always run eeschema
-standalone (which gets `api.sock` when no `kicad` PM is running).
+`KiCadIpc.candidate_sockets()` handles this: `$KICAD_API_SOCKET` (with
+`ipc://` added when missing), then `<tempdir>/kicad/api.sock`, then the
+sorted `api-*.sock` list, deduplicated in order.  `connect()` tries each in
+turn and attaches to the first socket that reports an open schematic.
+`detected_path` and the control bar's `socket` field name the one chosen.
 
 ## 4. Back-Annotation via CreateItems
 
@@ -296,21 +321,34 @@ the programmatic selection change as a user click.
 
 ### 6.1 Installation
 
-kipy must be installed as a **user prerequisite**, NOT a pqwave dependency:
+kipy must be installed as a **user prerequisite**, NOT a pqwave dependency.
+PyPI 0.7.1 is too old (no schematic support); build from Git with the matching
+KiCad source.  The recipe actually used for the 10.99 build:
 
 ```bash
-# From Git main branch (PyPI 0.7.1 is too old — no schematic support)
+git clone https://gitlab.com/kicad/code/kicad-python.git ~/Apps/kicad-python.git
 cd ~/Apps/kicad-python.git
-# Ensure kicad submodule points to the correct KiCad source
-pip install -e .
+
+# The clone leaves `kicad` as an uninitialised submodule (an empty directory).
+# Replace it with a real directory pointing at the KiCad source checkout:
+rmdir kicad 2>/dev/null || rm -rf kicad
+mkdir kicad
+ln -s ~/Apps/kicad.git/api kicad/api
+printf 'gitdir: %s\n' "$HOME/Apps/kicad.git/.git" > kicad/.git
+
+uv pip install -e .
 ```
 
-pqwave loads kipy via `PYTHONPATH`:
-```bash
-export PYTHONPATH=/home/wing/Apps/kicad-python.git:$PYTHONPATH
-```
+- `kicad/api` supplies the `.proto` files; `kicad/.git` makes the directory a
+  valid worktree of the KiCad repository (so `git describe` reports e.g.
+  `10.99.0-7077-g1501ef4a4b`).
+- The build backend pins `protoc-wheel-0==29`, matching protobuf 5.29.6 in
+  the venv.  A mismatched `protoc`/protobuf pair fails at import time.
+- Verify: `venv/bin/python -c "import kipy; print(kipy.__file__)"` should
+  point into `~/Apps/kicad-python.git`.
 
-Tests use `pytest.importorskip("kipy")` to gracefully skip when absent.
+Tests use `pytest.importorskip("kipy")` to gracefully skip when absent; the
+live suite also skips when no socket or no open schematic is available.
 
 ### 6.2 Connection
 
@@ -367,7 +405,11 @@ Netlist fixes for KiCad-specific quirks (apply in order):
 - [ ] Annotation IDs preserved on `DeleteItems` failure (retry, not orphan)
 - [ ] `CreateItems` batched — single request for all annotation texts
 - [ ] kipy exceptions are custom types, not Python builtins
-- [ ] Socket path: check for PID-suffixed socket when eeschema is standalone
+- [ ] Socket path: scan `api.sock` **and** `api-<pid>.sock` for a standalone eeschema
+- [ ] KiCad API server is off by default (`api.enable_server`); the bridge detects it, never edits the preference
+- [ ] Source-built binaries need `LD_LIBRARY_PATH=<prefix>/lib`; the bridge scopes it to the `kicad-cli` subprocess
+- [ ] kipy build pinned to the matching KiCad source (`kicad` shim dir) and `protoc-wheel-0==29`
+- [ ] Unknown probe targets: resolve first and return `False` — 10.99 answers `CPS_OK` regardless
 - [ ] `_eeschema.kiface` must be relinked (not just recompiled) after handler changes
 
 ## 9. Test Strategy
