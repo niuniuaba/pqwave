@@ -27,6 +27,10 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 _log = logging.getLogger(__name__)
 
+#: Fallback location of a source-built KiCad (``kicad-cli`` next to the
+#: local build tree). Tests monkeypatch this constant.
+_SOURCE_KICAD_CLI = os.path.expanduser("~/Apps/kicad/bin/kicad-cli")
+
 
 class KiCadBridge(SchematicBridge):
     """SchematicBridge for KiCad Eeschema.
@@ -89,6 +93,7 @@ class KiCadBridge(SchematicBridge):
             [kicad_cli, "sch", "export", "netlist", "--format", "spice",
              "-o", cir_path, sch_path],
             capture_output=True, text=True, timeout=30,
+            env=self._kicad_env(kicad_cli),
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -149,7 +154,9 @@ class KiCadBridge(SchematicBridge):
         """Return current connection state for the control bar.
 
         Never raises: an unresolved ``kicad-cli`` is reported as ``""`` and
-        IPC fields are ``None`` when no session is attached.
+        IPC fields are ``None`` when no session is attached. ``can_simulate``
+        is true only when both a schematic is connected and ``kicad-cli``
+        resolves.
         """
         try:
             kicad_cli = self._resolve_kicad_cli()
@@ -160,6 +167,7 @@ class KiCadBridge(SchematicBridge):
             "connected": self._connected_path is not None,
             "path": self._connected_path,
             "kicad_cli": kicad_cli,
+            "can_simulate": self._connected_path is not None and bool(kicad_cli),
             "has_ipc": self._has_ipc(),
             "socket": getattr(self._ipc, "socket_path", None),
             "version": getattr(self._ipc, "version", None),
@@ -317,20 +325,57 @@ class KiCadBridge(SchematicBridge):
     # ---- Tool resolution ----
 
     def _resolve_kicad_cli(self) -> str:
-        # Priority: constructor arg > settings > PATH
+        """Resolve ``kicad-cli``, preferring explicit configuration.
+
+        Order: constructor arg → ``state._kicad_config["kicad_cli"]`` →
+        ``state.tool_paths["kicad_cli"]`` → ``$PATH`` → the local source
+        build. A candidate is used only when the file exists.
+        """
         if self._kicad_cli and os.path.isfile(self._kicad_cli):
             return self._kicad_cli
         state = ApplicationState()
+        configured = (getattr(state, "_kicad_config", None) or {}).get("kicad_cli", "")
+        if configured and os.path.isfile(configured):
+            return configured
         custom = state.tool_paths.get("kicad_cli", "")
         if custom and os.path.isfile(custom):
             return custom
         found = shutil.which("kicad-cli")
         if found:
             return found
+        if os.path.isfile(_SOURCE_KICAD_CLI):
+            return _SOURCE_KICAD_CLI
         raise FileNotFoundError(
             "kicad-cli not found. Install KiCad 8.0+ or set the path in "
             "Settings > External Converter Paths."
         )
+
+    def _kicad_env(self, cli: str) -> dict[str, str]:
+        """Return a subprocess environment for the *cli* executable.
+
+        A source-built KiCad keeps its shared libraries in ``<prefix>/lib``
+        without installing a loader configuration, so ``kicad-cli`` needs
+        that directory on ``LD_LIBRARY_PATH``. Only a prefix that actually
+        contains the KiCad libraries is modified; a system install is used
+        as-is. The caller's ``os.environ`` is never mutated.
+        """
+        env = os.environ.copy()
+        prefix = os.path.dirname(os.path.dirname(os.path.realpath(cli)))
+        lib_dir = os.path.join(prefix, "lib")
+        try:
+            entries = os.listdir(lib_dir)
+        except OSError:
+            return env
+        if not any(
+            name.startswith(("libkigal.so", "libkicommon.so"))
+            for name in entries
+        ):
+            return env
+        existing = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = (
+            f"{lib_dir}{os.pathsep}{existing}" if existing else lib_dir
+        )
+        return env
 
     def _resolve_ngspice(self) -> str:
         return resolve_ngspice(self._ngspice)
