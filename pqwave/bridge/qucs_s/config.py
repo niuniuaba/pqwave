@@ -84,9 +84,22 @@ def apply_bridge_config(pqwave_exe: str,
     config_path = get_config_path()
     backup_path = config_path + ".pqwave_backup"
 
-    # Create backup (copy the file if it exists, otherwise an empty backup)
+    # Create backup (copy the file if it exists, otherwise an empty backup).
+    # Re-applying while already configured must NOT overwrite the pristine
+    # pre-pqwave backup with the pqwave settings — Disconnect would then
+    # restore pqwave instead of the real ngspice configuration.
     if os.path.exists(config_path):
-        shutil.copy2(config_path, backup_path)
+        current_exe = ""
+        try:
+            current_exe = read_config().get(
+                "General", "NgspiceExecutable", fallback=""
+            )
+        except configparser.Error:
+            pass
+        # Keep the first pristine (non-pqwave) backup.  A half-configured
+        # state that already names pqwave must not replace it.
+        if not os.path.exists(backup_path) or "pqwave" not in current_exe.lower():
+            shutil.copy2(config_path, backup_path)
     else:
         # Ensure directory exists for the backup
         os.makedirs(os.path.dirname(config_path), exist_ok=True)

@@ -43,8 +43,15 @@ class XschemBridge(SchematicBridge):
         netlist_dir = self._resolve_netlist_dir(sch_dir)
         os.makedirs(netlist_dir, exist_ok=True)
 
+        # User xschemrc files often call Tk-only commands (e.g. ``font
+        # configure``).  ``-x`` runs without Tk, so stub the command when
+        # it is absent; leave the real Tk command untouched when present.
+        headless_stub = (
+            "if {![llength [info commands font]]} {proc font args {}}"
+        )
         result = subprocess.run(
-            [xschem_bin, "-n", "-s", "-x", "-q", sch_path],
+            [xschem_bin, "-n", "-s", "-x", "-q",
+             "--preinit", headless_stub, sch_path],
             capture_output=True, text=True, timeout=30,
             cwd=sch_dir,
         )

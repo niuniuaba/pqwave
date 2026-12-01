@@ -29,10 +29,11 @@ class LeptonBridge(SchematicBridge):
     def export_netlist(self, sch_path: str) -> str:
         """Export SPICE netlist from a .sch file via lepton-netlist."""
         lepton_netlist = self._resolve_lepton_netlist()
+        sch_abs = os.path.abspath(sch_path)
         result = subprocess.run(
-            [lepton_netlist, "-g", "spice-sdb", "-o", "-", sch_path],
+            [lepton_netlist, "-g", "spice-sdb", "-o", "-", sch_abs],
             capture_output=True, text=True, timeout=30,
-            cwd=os.path.dirname(os.path.abspath(sch_path)),
+            cwd=os.path.dirname(sch_abs),
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -67,7 +68,18 @@ class LeptonBridge(SchematicBridge):
                     return True
             except (FileNotFoundError, subprocess.TimeoutExpired):
                 continue
-        return False
+        # lepton-schematic runs as ``guile -s .../lepton-schematic``, so the
+        # process name is ``guile`` and the checks above miss it.  The Scheme
+        # server only listens while lepton-schematic is running: use that.
+        import socket as _socket
+        state = ApplicationState()
+        port = getattr(state, "_lepton_config", {}).get("port", 9424)
+        try:
+            sock = _socket.create_connection(("127.0.0.1", port), timeout=0.5)
+            sock.close()
+            return True
+        except OSError:
+            return False
 
     def get_watch_extensions(self) -> list[str]:
         return [".sch"]
@@ -101,15 +113,43 @@ class LeptonBridge(SchematicBridge):
             except OSError:
                 pass
 
+        # lepton's spice-sdb emits ``.INCLUDE ./Simulation.cmd`` (or an
+        # inline ``.control`` block) with commands such as ``ac``/``plot``.
+        # In batch mode ngspice ignores ``plot`` and does not fill ``-r``
+        # from control-block analyses, so no .raw appears.  Add a ``write``
+        # of the current plot to the requested raw path.
+        fixed = self._inject_raw_write(fixed, raw_output)
+
         with open(cir_path, "w") as f:
             f.write(fixed)
 
         ngspice = self._resolve_ngspice()
+        # ngspice 47 prints "binary raw file <path>" for ``-r`` even when the
+        # netlist runs its analyses inside a ``.control`` block, and then
+        # discards that file.  It also deletes the ``-r`` target when the
+        # control block's own ``write`` uses the same path.  Write ``-r``
+        # output to a temp name instead: a control-block ``write`` lands at
+        # *raw_output* untouched, and plain (.ac/.tran) netlists can be
+        # moved into place afterwards.
+        tmp_raw = raw_output + ".ngspice-tmp"
+        try:
+            os.unlink(tmp_raw)
+        except OSError:
+            pass
         result = subprocess.run(
-            [ngspice, "-b", "-r", raw_output, cir_path],
+            [ngspice, "-b", "-r", tmp_raw, cir_path],
             capture_output=True, text=True, timeout=300,
             cwd=sch_dir,
         )
+        # A control-block ``write`` produced raw_output directly; otherwise
+        # take whatever ngspice put at the temp path (plain .ac/.tran).
+        if not (os.path.exists(raw_output) and os.path.getsize(raw_output) > 0):
+            if os.path.exists(tmp_raw) and os.path.getsize(tmp_raw) > 0:
+                os.replace(tmp_raw, raw_output)
+        try:
+            os.unlink(tmp_raw)
+        except OSError:
+            pass
         raw_ok = result.returncode == 0 and os.path.exists(raw_output)
         return {
             "returncode": result.returncode,
@@ -138,6 +178,43 @@ class LeptonBridge(SchematicBridge):
     def clear_dc_stamps(self) -> None:
         """Clear DC operating-point floating-text labels."""
         self._ensure_cross_probe().send_command("$CLEAR:DC")
+
+    # ---- Netlist adaptation ----
+
+    @staticmethod
+    def _inject_raw_write(netlist: str, raw_path: str) -> str:
+        """Make ngspice batch mode write *raw_path*.
+
+        lepton's spice-sdb output puts analyses in a control block — inline
+        or, as in its examples, in ``.INCLUDE ./Simulation.cmd``.  Batch
+        mode ignores ``plot`` and does not populate the ``-r`` file for
+        control-block analyses, so the raw would never be written.
+
+        A control block containing ``write "<raw>" all`` runs after the
+        analyses and writes the current plot.  When the netlist has its own
+        inline control block the write is inserted before its final
+        ``.endc``; otherwise a separate block is added before ``.end``
+        (this covers analyses hidden in an included file).
+        """
+        # ngspice strips single quotes but treats double quotes literally in
+        # ``write``, so single-quote the filename (handles spaces).
+        escaped = raw_path.replace("'", "")
+        command = f"  write '{escaped}' all\n"
+        if command in netlist:
+            return netlist  # already injected
+        lowered = netlist.lower()
+        endc = lowered.rfind(".endc")
+        if ".control" in lowered and endc >= 0:
+            return netlist[:endc] + command + netlist[endc:]
+        block = f"\n.control\n{command}.endc\n"
+        # Insert before the final ``.end`` line (not a subcircuit's ``.ends``).
+        lines = netlist.splitlines(keepends=True)
+        for i in range(len(lines) - 1, -1, -1):
+            token = lines[i].strip().lower().split(None, 1)
+            if token and token[0] == ".end":
+                lines.insert(i, block)
+                return "".join(lines)
+        return netlist + block
 
     # ---- Tool resolution ----
 

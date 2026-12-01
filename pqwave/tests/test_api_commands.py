@@ -172,6 +172,17 @@ COMMAND_SPECS = {
     "xschem_probe_part": {"needs": "bridge", "valid_call": "xschem_probe_part('R1', pin='1')"},
     "xschem_clear":      {"needs": "bridge", "valid_call": "xschem_clear()"},
     "xschem_simulate":   {"needs": "bridge", "valid_call": "xschem_simulate(sch_path=None)"},
+
+    # lepton-eda bridge / cross-probe
+    "lepton_connect":    {"needs": "none", "valid_call": "lepton_connect(path=None)"},
+    "lepton_disconnect": {"needs": "none", "valid_call": "lepton_disconnect()"},
+    "lepton_config":     {"needs": "none", "valid_call": "lepton_config('port')"},
+    "lepton_probe_net":  {"needs": "bridge", "valid_call": "lepton_probe_net('Vout')"},
+    "lepton_probe_part": {"needs": "bridge", "valid_call": "lepton_probe_part('Q1', pin='1')"},
+    "lepton_clear":      {"needs": "bridge", "valid_call": "lepton_clear()"},
+    "lepton_annotate_dc": {"needs": "bridge", "valid_call": "lepton_annotate_dc({})"},
+    "lepton_clear_annotations": {"needs": "bridge", "valid_call": "lepton_clear_annotations()"},
+    "lepton_simulate":   {"needs": "bridge", "valid_call": "lepton_simulate(sch_path=None)"},
 }
 
 

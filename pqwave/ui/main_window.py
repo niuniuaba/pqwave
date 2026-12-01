@@ -1103,6 +1103,16 @@ class MainWindow(QMainWindow):
                 f"[lepton] Simulation complete: "
                 f"{len(self.state.datasets[-1].variables)} signals loaded\n"
             )
+        else:
+            # ngspice may exit 0 yet produce no file (e.g. batch mode
+            # ignored a .control ``plot``).  Never leave the user without
+            # feedback after "Exporting netlist + running simulation...".
+            stderr = (result.get("stderr") or "").strip()
+            tail = "\n".join(stderr.splitlines()[-8:])
+            self.chat_panel.append_output(
+                "[lepton] ngspice finished but produced no .raw file.\n"
+                + (f"{tail}\n" if tail else "")
+            )
         self._lepton_simulating = False
         if self.lepton_control_bar:
             self.lepton_control_bar.set_simulating(False)
@@ -1646,6 +1656,8 @@ class MainWindow(QMainWindow):
             f"       NgspiceParams     = {status['params'] or '(empty)'}\n"
         )
 
+        # Already configured: report state and stop.  A confirmation dialog
+        # here would only ask whether to re-apply an identical config.
         if status["configured"]:
             self.chat_panel.append_output(
                 "[qucs] Already configured correctly.\n"
@@ -1654,7 +1666,7 @@ class MainWindow(QMainWindow):
             self.qucs_control_bar.refresh()
             return
 
-        # Show dialog with current vs proposed
+        # Initial setup: show dialog with current vs proposed
         import shutil as _shutil
 
         pqwave_exe = _shutil.which("pqwave") or "pqwave"

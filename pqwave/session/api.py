@@ -2956,3 +2956,83 @@ def _cmd_xschem_clear(session: SessionAPI):
 )
 def _cmd_xschem_config(session: SessionAPI, key: str, value=None):
     return session.xschem_config(key, value)
+
+
+# ---- Lepton-EDA bridge -------------------------------------------------
+
+
+@api_command(
+    "lepton_connect",
+    "lepton_connect(path=None)",
+    "Connect to lepton-eda bridge (cross-probe and back-annotation)",
+)
+def _cmd_lepton_connect(session: SessionAPI, path: str = None):
+    return session.lepton_connect(path)
+
+
+@api_command(
+    "lepton_disconnect", "lepton_disconnect()", "Disconnect from lepton-eda bridge"
+)
+def _cmd_lepton_disconnect(session: SessionAPI):
+    return session.lepton_disconnect()
+
+
+@api_command(
+    "lepton_simulate",
+    "lepton_simulate(sch_path=None)",
+    "Run lepton-netlist -> ngspice pipeline for a .sch file",
+)
+def _cmd_lepton_simulate(session: SessionAPI, sch_path: str = None):
+    return session.lepton_simulate(sch_path)
+
+
+@api_command(
+    "lepton_probe_net",
+    "lepton_probe_net(name)",
+    "Cross-probe: highlight a net in lepton-schematic",
+)
+def _cmd_lepton_probe_net(session: SessionAPI, name: str):
+    return session.lepton_probe_net(name)
+
+
+@api_command(
+    "lepton_probe_part",
+    "lepton_probe_part(ref, pin=None)",
+    "Cross-probe: highlight a component or pin in lepton-schematic",
+)
+def _cmd_lepton_probe_part(session: SessionAPI, ref: str, pin: str = None):
+    return session.lepton_probe_part(ref, pin)
+
+
+@api_command(
+    "lepton_clear", "lepton_clear()", "Clear all cross-probe highlights in lepton-schematic"
+)
+def _cmd_lepton_clear(session: SessionAPI):
+    return session.lepton_clear()
+
+
+@api_command(
+    "lepton_annotate_dc",
+    "lepton_annotate_dc(voltages=None)",
+    "Stamp DC operating-point voltages onto lepton-schematic nets",
+)
+def _cmd_lepton_annotate_dc(session: SessionAPI, voltages: dict | None = None):
+    return session.lepton_annotate_dc(voltages)
+
+
+@api_command(
+    "lepton_clear_annotations",
+    "lepton_clear_annotations()",
+    "Clear all floating labels and DC stamps from lepton-schematic",
+)
+def _cmd_lepton_clear_annotations(session: SessionAPI):
+    return session.lepton_clear_annotations()
+
+
+@api_command(
+    "lepton_config",
+    "lepton_config(key, value=None)",
+    "Get or set lepton-eda bridge configuration",
+)
+def _cmd_lepton_config(session: SessionAPI, key: str, value=None):
+    return session.lepton_config(key, value)

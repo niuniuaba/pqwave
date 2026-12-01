@@ -65,8 +65,11 @@ class TestXschemBridgeExport:
         # user's configured netlist_dir was the behaviour removed in the
         # streamline-eda-integrations change, and these older assertions were
         # still demanding the deleted flags.
-        assert cmd == ["/usr/bin/xschem", "-n", "-s", "-x", "-q",
-                       xschem_env["sch"]], f"unexpected invocation: {cmd}"
+        # `--preinit` stubs Tk's `font` command when xschem runs without Tk, so
+        # user xschemrc files that call `font configure` still load headlessly.
+        assert cmd[:5] == ["/usr/bin/xschem", "-n", "-s", "-x", "-q"]
+        assert "--preinit" in cmd
+        assert cmd[-1] == xschem_env["sch"]
         assert "--tcl" not in cmd, "netlist_dir must not be overridden"
         assert mock_run.call_args[1]["cwd"] == xschem_env["sch_dir"]
         assert mock_run.call_args[1]["timeout"] == 30

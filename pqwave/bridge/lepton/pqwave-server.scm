@@ -3,7 +3,7 @@
 ;;   ~/.config/lepton-eda/gafrc
 ;; Menu additions are in menu-additions.scm (loaded separately).
 ;; This file contains the TCP server, cross-probe logic, and back-annotation.
-;; VERSION: 13
+;; VERSION: 14
 
 (use-modules (srfi srfi-1) (srfi srfi-13) (ice-9 rdelim) (ice-9 regex) (ice-9 threads) (ice-9 hash-table))
 (use-modules (lepton attrib) (lepton object) (lepton object foreign) (lepton page) (lepton log))
@@ -320,6 +320,15 @@
                    (lambda _ #f))))))
          objs)))))
 
-;; Start the server.
-(pqwave-start-server pqwave-port)
-(pqwave-log-status! "listening")
+;; Start the server only inside lepton-schematic.  gafrc is loaded by every
+;; lepton tool, including lepton-netlist; binding 9424 there would fail (or
+;; worse, steal pqwave's connection) and pollute netlist stderr.
+(define (pqwave-schematic-process?)
+  (let ((cmd (command-line)))
+    (and (pair? cmd)
+         (string? (car cmd))
+         (string-contains (car cmd) "lepton-schematic"))))
+
+(when (pqwave-schematic-process?)
+  (pqwave-start-server pqwave-port)
+  (pqwave-log-status! "listening"))

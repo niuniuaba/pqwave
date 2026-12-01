@@ -10,9 +10,11 @@ CRITICAL: This module MUST NOT import Qt. It runs headless, before
 QApplication exists.
 """
 
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -258,7 +260,29 @@ class QucsBridgeRunner:
 
     @staticmethod
     def _launch_pqwave(copied_files: list[str]) -> int:
-        """Launch the pqwave GUI as a detached subprocess."""
+        """Open results in the running pqwave, or launch one if none exists.
+
+        Qucs-S invokes this bridge as its simulator, often while the user
+        already has pqwave open.  Launching a second GUI makes it fail to
+        bind the wave-receiver port (2026).  Hand the files to the running
+        instance over that same port with ``open_file`` commands.
+        """
+        port = _wave_port()
+        if hand_off_to_running_instance(copied_files, port=port):
+            sys.stderr.write(
+                f"qucs-bridge: handed {len(copied_files)} result file(s) "
+                f"to running pqwave on port {port}\n"
+            )
+            return 0
+        if _port_is_open(port):
+            # Something (not a responsive pqwave) owns the port; launching
+            # another GUI would only repeat the port-conflict failure.
+            sys.stderr.write(
+                f"qucs-bridge: port {port} is in use but did not accept "
+                f"results; open manually: {', '.join(copied_files)}\n"
+            )
+            return 1
+
         cmd = [sys.executable, "-m", "pqwave.main"] + copied_files
         try:
             subprocess.Popen(
@@ -278,6 +302,107 @@ class QucsBridgeRunner:
                 f"qucs-bridge: failed to launch pqwave: {exc}\n"
             )
         return 0
+
+
+DEFAULT_WAVE_PORT = 2026
+
+
+def _wave_port() -> int:
+    """Wave-receiver port of the running pqwave (env override supported)."""
+    try:
+        return int(os.environ.get("PQWAVE_WAVE_PORT", DEFAULT_WAVE_PORT))
+    except ValueError:
+        return DEFAULT_WAVE_PORT
+
+
+def _port_is_open(port: int, timeout: float = 0.5) -> bool:
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        sock.close()
+        return True
+    except OSError:
+        return False
+
+
+def _read_response(
+    sock: socket.socket, buf: bytes, want_id: str
+) -> tuple[dict | None, bytes]:
+    """Read newline-delimited JSON until the response with *want_id* arrives."""
+    while True:
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                response = json.loads(line.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(response, dict) and response.get("id") == want_id:
+                return response, buf
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None, buf
+        buf += chunk
+
+
+def _send_json_command(
+    sock: socket.socket, buf: bytes, payload: dict, timeout: float
+) -> tuple[dict | None, bytes]:
+    sock.sendall(
+        ("json " + json.dumps(payload) + "\n").encode("utf-8")
+    )
+    sock.settimeout(timeout)
+    return _read_response(sock, buf, str(payload["id"]))
+
+
+def hand_off_to_running_instance(
+    files: list[str], port: int | None = None, timeout: float = 3.0
+) -> bool:
+    """Send *files* to a running pqwave via its wave receiver.
+
+    Verifies the listener is pqwave with ``ping`` first, then sends one
+    ``open_file`` per file.  Returns False when no pqwave accepts them.
+    """
+    if not files:
+        return False
+    port = _wave_port() if port is None else port
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    except OSError:
+        return False
+    try:
+        buf = b""
+        pong, buf = _send_json_command(
+            sock, buf, {"command": "ping", "id": "qucs-ping"}, timeout
+        )
+        if (
+            pong is None
+            or pong.get("status") != "success"
+            or not (pong.get("data") or {}).get("pong")
+        ):
+            return False
+        for index, path in enumerate(files):
+            response, buf = _send_json_command(
+                sock,
+                buf,
+                {
+                    "command": "open_file",
+                    "args": {"raw_file": os.path.abspath(path)},
+                    "id": f"qucs-open-{index}",
+                },
+                timeout,
+            )
+            if response is None or response.get("status") != "success":
+                return False
+        return True
+    except (OSError, socket.timeout):
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def main() -> int:

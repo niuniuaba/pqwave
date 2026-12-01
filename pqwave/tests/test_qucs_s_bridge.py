@@ -5,10 +5,14 @@ orchestrator.  Subprocess calls are mocked so the tests run without a
 real ngspice installation.
 """
 
+import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import threading
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -18,6 +22,7 @@ from pqwave.bridge.qucs_s.wrapper import (
     copy_output_files,
     extract_schematic_path,
     find_output_files,
+    hand_off_to_running_instance,
     main,
     resolve_ngspice,
 )
@@ -421,9 +426,14 @@ class TestQucsBridgeRunner:
     # ------------------------------------------------------------------
 
     def test_launch_pqwave_detached(self, tmp_path):
-        """pqwave is launched with start_new_session=True."""
+        """pqwave is launched with start_new_session=True when none is running."""
         copied = [str(tmp_path / "bridge.tran1.plot")]
-        with mock.patch("subprocess.Popen") as mock_popen:
+        with mock.patch(
+            "pqwave.bridge.qucs_s.wrapper.hand_off_to_running_instance",
+            return_value=False,
+        ), mock.patch(
+            "pqwave.bridge.qucs_s.wrapper._port_is_open", return_value=False
+        ), mock.patch("subprocess.Popen") as mock_popen:
             exit_code = QucsBridgeRunner._launch_pqwave(copied)
             assert exit_code == 0
             mock_popen.assert_called_once()
@@ -442,9 +452,37 @@ class TestQucsBridgeRunner:
     def test_launch_pqwave_file_not_found(self, tmp_path):
         """When pqwave is not found, a warning is printed and 0 is returned."""
         copied = [str(tmp_path / "bridge.tran1.plot")]
-        with mock.patch("subprocess.Popen", side_effect=FileNotFoundError):
+        with mock.patch(
+            "pqwave.bridge.qucs_s.wrapper.hand_off_to_running_instance",
+            return_value=False,
+        ), mock.patch(
+            "pqwave.bridge.qucs_s.wrapper._port_is_open", return_value=False
+        ), mock.patch("subprocess.Popen", side_effect=FileNotFoundError):
             exit_code = QucsBridgeRunner._launch_pqwave(copied)
             assert exit_code == 0
+
+    def test_launch_pqwave_hands_off_to_running_instance(self, tmp_path):
+        """A running pqwave receives the files; no second GUI is started."""
+        copied = [str(tmp_path / "bridge.tran1.plot")]
+        with mock.patch(
+            "pqwave.bridge.qucs_s.wrapper.hand_off_to_running_instance",
+            return_value=True,
+        ) as hand_off, mock.patch("subprocess.Popen") as mock_popen:
+            assert QucsBridgeRunner._launch_pqwave(copied) == 0
+            hand_off.assert_called_once()
+            mock_popen.assert_not_called()
+
+    def test_launch_pqwave_busy_port_does_not_launch(self, tmp_path):
+        """A port held by a non-responsive service must not spawn a duplicate."""
+        copied = [str(tmp_path / "bridge.tran1.plot")]
+        with mock.patch(
+            "pqwave.bridge.qucs_s.wrapper.hand_off_to_running_instance",
+            return_value=False,
+        ), mock.patch(
+            "pqwave.bridge.qucs_s.wrapper._port_is_open", return_value=True
+        ), mock.patch("subprocess.Popen") as mock_popen:
+            assert QucsBridgeRunner._launch_pqwave(copied) == 1
+            mock_popen.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -485,3 +523,246 @@ class TestMain:
                 ):
                     exit_code = main()
                     assert exit_code == 0
+
+
+# ---------------------------------------------------------------------------
+# Hand-off to a running pqwave
+# ---------------------------------------------------------------------------
+
+class _FakeWaveServer:
+    """Minimal pqwave wave-receiver: ping + open_file JSON responses."""
+
+    def __init__(self, pong: bool = True, open_status: str = "success"):
+        self.pong = pong
+        self.open_status = open_status
+        self.files: list[str] = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        conn, _ = self.sock.accept()
+        buf = b""
+        try:
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if not line.startswith(b"json "):
+                        continue
+                    command = json.loads(line[5:])
+                    command_id = command.get("id")
+                    if command["command"] == "ping":
+                        data_payload = {"pong": True} if self.pong else {}
+                        response = {
+                            "status": "success",
+                            "data": data_payload,
+                            "id": command_id,
+                        }
+                    elif command["command"] == "open_file":
+                        self.files.append(command["args"]["raw_file"])
+                        response = {
+                            "status": self.open_status,
+                            "id": command_id,
+                        }
+                    else:
+                        response = {"status": "error", "id": command_id}
+                    conn.sendall((json.dumps(response) + "\n").encode())
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def _free_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+class TestHandOffToRunningInstance:
+    def test_sends_open_file_for_each_result(self, tmp_path):
+        server = _FakeWaveServer()
+        try:
+            files = [str(tmp_path / "bridge.tr1.plot"),
+                     str(tmp_path / "bridge.ac1.raw")]
+            assert hand_off_to_running_instance(files, port=server.port)
+            assert server.files == [os.path.abspath(f) for f in files]
+        finally:
+            server.close()
+
+    def test_returns_false_without_listener(self):
+        assert not hand_off_to_running_instance(
+            ["/tmp/x.raw"], port=_free_port(), timeout=0.5
+        )
+
+    def test_rejects_service_that_is_not_pqwave(self):
+        server = _FakeWaveServer(pong=False)
+        try:
+            assert not hand_off_to_running_instance(
+                ["/tmp/x.raw"], port=server.port
+            )
+            assert server.files == []
+        finally:
+            server.close()
+
+    def test_returns_false_when_open_file_fails(self):
+        server = _FakeWaveServer(open_status="error")
+        try:
+            assert not hand_off_to_running_instance(
+                ["/tmp/x.raw"], port=server.port
+            )
+        finally:
+            server.close()
+
+
+# ---------------------------------------------------------------------------
+# Config backup preservation
+# ---------------------------------------------------------------------------
+
+class TestConfigBackupPreservation:
+    def _write_config(self, tmp_path, monkeypatch) -> Path:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        path = tmp_path / ".config" / "qucs" / "qucs_s.conf"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "[General]\n"
+            "NgspiceExecutable=/usr/bin/ngspice\n"
+            "NgspiceParams=\n"
+        )
+        return path
+
+    def test_reapply_does_not_overwrite_pristine_backup(
+        self, tmp_path, monkeypatch
+    ):
+        from pqwave.bridge.qucs_s.config import (
+            apply_bridge_config,
+            get_config_path,
+            restore_config,
+        )
+
+        self._write_config(tmp_path, monkeypatch)
+        apply_bridge_config(pqwave_exe="/opt/pqwave")
+        backup = Path(get_config_path() + ".pqwave_backup")
+        original = backup.read_bytes()
+        assert b"ngspice" in original.lower()
+        assert b"pqwave" not in original.lower()
+
+        applied = Path(get_config_path()).read_bytes()
+        assert b"/opt/pqwave" in applied
+
+        apply_bridge_config(pqwave_exe="/opt/pqwave")
+        assert backup.read_bytes() == original
+
+        assert restore_config(str(backup))
+        restored = Path(get_config_path()).read_text()
+        assert "NgspiceExecutable=/usr/bin/ngspice" in restored
+
+    def test_half_configured_does_not_replace_pristine_backup(
+        self, tmp_path, monkeypatch
+    ):
+        from pqwave.bridge.qucs_s.config import (
+            apply_bridge_config,
+            get_config_path,
+        )
+
+        path = self._write_config(tmp_path, monkeypatch)
+        apply_bridge_config(pqwave_exe="/opt/pqwave")
+        backup = Path(get_config_path() + ".pqwave_backup")
+        original = backup.read_bytes()
+
+        # Qucs-S half-state: executable switched but params lost.
+        path.write_text(
+            "[General]\nNgspiceExecutable=/opt/pqwave\nNgspiceParams=\n"
+        )
+        apply_bridge_config(pqwave_exe="/opt/pqwave")
+        assert backup.read_bytes() == original
+
+
+# ---------------------------------------------------------------------------
+# Connect confirmation dialog
+# ---------------------------------------------------------------------------
+
+class TestQucsConnectDialog:
+    def _run(self, configured: bool, answer):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import pqwave.ui.main_window as mw
+
+        bridge = mock.MagicMock()
+        bridge.detect_tool.return_value = "/tmp/qucs_s.conf"
+        bridge.get_status.return_value = {
+            "configured": configured,
+            "exe": "/opt/pqwave" if configured else "/usr/bin/ngspice",
+            "params": "--qucs-bridge" if configured else "",
+        }
+        bridge.connect.return_value = True
+        stub = SimpleNamespace(
+            _qucs_bridge=bridge,
+            qucs_control_bar=mock.MagicMock(),
+            chat_panel=mock.MagicMock(),
+            _main_splitter=mock.MagicMock(),
+        )
+        with mock.patch.object(
+            mw.QMessageBox, "question", return_value=answer
+        ) as question, mock.patch.object(
+            mw.QMessageBox, "information"
+        ) as information:
+            mw.MainWindow._on_qucs_connect(stub)
+        return bridge, stub, question, information
+
+    def test_already_configured_skips_dialog(self):
+        from pqwave.ui.main_window import QMessageBox
+
+        bridge, stub, question, information = self._run(
+            True, QMessageBox.StandardButton.Ok
+        )
+        question.assert_not_called()
+        information.assert_not_called()
+        bridge.connect.assert_not_called()
+        chat = " ".join(
+            str(call.args[0])
+            for call in stub.chat_panel.append_output.call_args_list
+        )
+        assert "Already configured correctly" in chat
+
+    def test_confirmation_shown_on_initial_setup(self):
+        from pqwave.ui.main_window import QMessageBox
+
+        bridge, stub, question, information = self._run(
+            False, QMessageBox.StandardButton.Ok
+        )
+        question.assert_called_once()
+        bridge.connect.assert_called_once()
+        information.assert_called_once()
+        chat = " ".join(
+            str(call.args[0])
+            for call in stub.chat_panel.append_output.call_args_list
+        )
+        assert "Configured" in chat
+
+    def test_cancel_on_initial_setup_leaves_config_untouched(self):
+        from pqwave.ui.main_window import QMessageBox
+
+        bridge, stub, question, information = self._run(
+            False, QMessageBox.StandardButton.Cancel
+        )
+        question.assert_called_once()
+        bridge.connect.assert_not_called()
+        information.assert_not_called()
+        chat = " ".join(
+            str(call.args[0])
+            for call in stub.chat_panel.append_output.call_args_list
+        )
+        assert "Cancelled" in chat
