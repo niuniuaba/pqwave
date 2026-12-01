@@ -1,13 +1,11 @@
-"""KiCad-specific SchematicBridge implementation — Level 1 (no cross-probe).
+"""KiCad-specific SchematicBridge implementation.
 
 Uses kicad-cli for netlist export and ngspice for simulation.
-Back-annotation via KiCad IPC API (CreateItems/UpdateItems/DeleteItems)
-when kicad-python (kipy) is installed and KiCad IPC API is enabled.
-
-Cross-probe (highlight net/component in Eeschema) is NOT supported
-at this level — it requires selection API handlers
-(GetSelection/AddToSelection/ClearSelection) that are not yet
-registered in KiCad's upstream eeschema API handler.
+Connection, cross-probe and back-annotation run over the KiCad IPC API
+through :class:`~pqwave.bridge.kicad.ipc.KiCadIpc` and
+:class:`~pqwave.bridge.kicad.probe.KiCadProbe`; kicad-python (kipy) is
+imported lazily so file-based simulation does not need it at module
+import time.
 """
 
 import logging
@@ -15,7 +13,7 @@ import os
 import re
 import shutil
 import subprocess
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from pqwave.bridge.schem_bridge import SchematicBridge, NetlistFix, resolve_ngspice
 from pqwave.bridge.kicad.fixes import (
@@ -24,11 +22,14 @@ from pqwave.bridge.kicad.fixes import (
 from pqwave.bridge.netlist_postprocessor import NetlistPostProcessor
 from pqwave.models.state import ApplicationState
 
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from pqwave.bridge.kicad.ipc import KiCadIpc
+
 _log = logging.getLogger(__name__)
 
 
 class KiCadBridge(SchematicBridge):
-    """SchematicBridge for KiCad Eeschema — Level 1.
+    """SchematicBridge for KiCad Eeschema.
 
     Simulation pipeline:
       1. Export SPICE netlist via kicad-cli
@@ -36,19 +37,28 @@ class KiCadBridge(SchematicBridge):
       3. Run ngspice -b -r output.raw
       4. Load .raw results
 
-    Back-annotation (requires KiCad 10+ with IPC API enabled):
-      - annotate_dc(): stamp DC operating-point values as SchematicText
-      - clear_annotations(): remove annotation text items
-
-    Cross-probe is NOT available — probe_net/probe_part/clear_probe
-    log a message and return silently.
+    Cross-probe and back-annotation go through the KiCad IPC API
+    (KiCad 10.99+ with the API server enabled) and are independent of
+    the simulation capability: a bridge can be connected for simulation
+    with ``has_ipc`` false.
     """
 
-    def __init__(self, kicad_cli_path: str = "", ngspice_path: str = ""):
+    def __init__(self, kicad_cli_path: str = "", ngspice_path: str = "",
+                 ipc: "KiCadIpc | None" = None):
         super().__init__()
         self._kicad_cli = kicad_cli_path
         self._ngspice = ngspice_path
         self._connected_path: str | None = None
+
+        # IPC connection and cross-probe delegate. Imported here rather than
+        # at module scope: kipy is optional for file-based simulation, so
+        # importing this module must not require it.
+        if ipc is None:
+            from pqwave.bridge.kicad.ipc import KiCadIpc
+            ipc = KiCadIpc()
+        self._ipc = ipc
+        from pqwave.bridge.kicad.probe import KiCadProbe
+        self._probe = KiCadProbe(self._ipc)
 
         # IPC back-annotation state (lazy-initialised)
         self._kipy_kicad = None       # kipy.KiCad instance
@@ -99,21 +109,17 @@ class KiCadBridge(SchematicBridge):
         """Return KiCad-specific fixes in the correct order."""
         return [StripSlashes(), FixDiodePins(), FixBJTPins(), MoveControlBlock()]
 
-    def probe_net(self, net_name: str) -> None:
-        """Cross-probe not available at Level 1.
+    def probe_net(self, net_name: str) -> bool:
+        """Highlight *net_name* in Eeschema; False when not acknowledged."""
+        return self._probe.probe_net(net_name)
 
-        Requires GetSelection/AddToSelection/ClearSelection handlers
-        not yet in upstream KiCad's eeschema API handler.
-        """
-        _log.debug("KiCad probe_net(%r): not available (Level 1)", net_name)
+    def probe_part(self, ref: str, pin: Optional[str] = None) -> bool:
+        """Select *ref* (optionally a pin) in Eeschema."""
+        return self._probe.probe_part(ref, pin)
 
-    def probe_part(self, ref: str, pin: Optional[str] = None) -> None:
-        """Cross-probe not available at Level 1."""
-        _log.debug("KiCad probe_part(%r): not available (Level 1)", ref)
-
-    def clear_probe(self) -> None:
-        """Cross-probe not available at Level 1."""
-        _log.debug("KiCad clear_probe: not available (Level 1)")
+    def clear_probe(self) -> bool:
+        """Clear Eeschema's selection and net highlight."""
+        return self._probe.clear()
 
     def detect_tool(self) -> Optional[str]:
         try:
@@ -144,66 +150,86 @@ class KiCadBridge(SchematicBridge):
         return self._connected_path
 
     def get_status(self) -> dict:
-        """Return current connection state for the control bar."""
+        """Return current connection state for the control bar.
+
+        Never raises: an unresolved ``kicad-cli`` is reported as ``""`` and
+        IPC fields are ``None`` when no session is attached.
+        """
+        try:
+            kicad_cli = self._resolve_kicad_cli()
+        except Exception as e:
+            _log.debug("kicad-cli not resolved for status: %s", e)
+            kicad_cli = ""
         return {
             "connected": self._connected_path is not None,
             "path": self._connected_path,
-            "kicad_cli": shutil.which("kicad-cli") or "",
+            "kicad_cli": kicad_cli,
             "has_ipc": self._has_ipc(),
+            "socket": getattr(self._ipc, "socket_path", None),
+            "version": getattr(self._ipc, "version", None),
         }
 
     def connect(self, sch_path: str = "") -> bool:
-        """Connect to KiCad Eeschema via IPC and detect the open schematic.
+        """Attach the bridge to a schematic and, when possible, to Eeschema.
 
-        If *sch_path* is given, uses it directly.  Otherwise queries
-        ``GetOpenDocuments`` to find the schematic currently open in
-        Eeschema.  Verifies kicad-cli is available for simulation.
+        The two capabilities are independent:
+
+        * An explicit *sch_path* only needs to exist and to have ``kicad-cli``
+          available for simulation. If the open Eeschema document is a
+          different schematic, IPC stays unattached but the connection
+          succeeds for file-based simulation.
+        * Without a path, IPC is mandatory: the schematic open in Eeschema
+          is auto-detected, and ``False`` is returned when no session can be
+          attached.
         """
-        if sch_path:
-            if not os.path.isfile(sch_path):
-                _log.error("Schematic not found: %s", sch_path)
-                return False
-        else:
-            # Auto-detect from running Eeschema
-            client = self._get_ipc_client()
-            if client is not None:
-                try:
-                    from kipy.proto.common.commands.editor_commands_pb2 import (
-                        GetOpenDocuments, GetOpenDocumentsResponse,
-                    )
-                    from kipy.proto.common.types import DocumentType
-                    req = GetOpenDocuments()
-                    req.type = DocumentType.DOCTYPE_SCHEMATIC
-                    resp = client.send(req, GetOpenDocumentsResponse)
-                    if resp.documents:
-                        doc = resp.documents[0]
-                        sch_path = os.path.join(
-                            doc.project.path,
-                            doc.project.name + ".kicad_sch",
-                        )
-                        _log.info("Auto-detected schematic: %s", sch_path)
-                except Exception as e:
-                    _log.warning("Could not auto-detect schematic: %s", e)
-
-            if not sch_path or not os.path.isfile(sch_path):
-                _log.error(
-                    "No schematic given and could not auto-detect from Eeschema. "
-                    "Open a schematic in KiCad Eeschema first, or pass a path."
-                )
-                return False
+        explicit = os.path.abspath(sch_path) if sch_path else ""
+        if explicit and not os.path.isfile(explicit):
+            _log.error("Schematic not found: %s", sch_path)
+            return False
 
         try:
             self._resolve_kicad_cli()
+            cli_ok = True
         except FileNotFoundError:
-            _log.error("kicad-cli not found")
+            cli_ok = False
+            _log.warning(
+                "kicad-cli not found — IPC-only connection, simulation "
+                "will be unavailable"
+            )
+
+        ipc_ok = self._ipc.connect(explicit)
+        if ipc_ok:
+            self._last_ipc_error = None
+            self._connected_path = explicit or self._ipc.detected_path
+            _log.info("Connected to %s (IPC attached)", self._connected_path)
+            return True
+
+        self._last_ipc_error = self._ipc.last_error
+        if explicit:
+            if cli_ok:
+                self._connected_path = explicit
+                _log.info(
+                    "Connected to %s for simulation; IPC unavailable: %s",
+                    explicit, self._last_ipc_error,
+                )
+                return True
+            _log.error("Cannot connect to %s: %s", explicit, self._last_ipc_error)
             return False
-        self._connected_path = os.path.abspath(sch_path)
-        return True
+
+        _log.error(
+            "No schematic given and none auto-detected over IPC: %s",
+            self._last_ipc_error,
+        )
+        return False
 
     def disconnect(self) -> bool:
         """Clear connection state and cursor annotation texts (full forget)."""
         self.clear_cursor_annotations(forget_positions=True)
         self._disconnect_ipc()
+        try:
+            self._ipc.close()
+        except Exception as e:
+            _log.debug("IPC close error: %s", e)
         self._connected_path = None
         return True
 
@@ -316,8 +342,8 @@ class KiCadBridge(SchematicBridge):
     # ---- IPC back-annotation (KiCad 10+ with IPC API enabled) ----
 
     def _has_ipc(self) -> bool:
-        """Check whether the KiCad IPC API is reachable."""
-        return self._get_ipc_client() is not None
+        """Check whether a KiCad IPC session is attached."""
+        return self._ipc.connected
 
     def _get_ipc_client(self):
         """Get or create a kipy client connected to KiCad's IPC API.
