@@ -1214,6 +1214,13 @@ class TestXschemBridgeCommands:
 # ======================================================================
 
 
+class _FakeKiCadProbe:
+    """Mirrors KiCadProbe: each command resets then records ``last_error``."""
+
+    def __init__(self):
+        self.last_error: str | None = None
+
+
 class _FakeKiCadBridge:
     """Minimal KiCadBridge stand-in; records calls and returns fixed results."""
 
@@ -1224,13 +1231,16 @@ class _FakeKiCadBridge:
         probe_net_ok: bool = True,
         probe_part_ok: bool = True,
         clear_ok: bool = True,
+        probe_error: str | None = "no net named 'AC_N' in the open schematic",
     ):
         self.connect_ok = connect_ok
         self.probe_net_ok = probe_net_ok
         self.probe_part_ok = probe_part_ok
         self.clear_ok = clear_ok
+        self.probe_error = probe_error
         self.connected_path: str | None = None
         self._last_ipc_error = "no KiCad IPC session is attached"
+        self._probe = _FakeKiCadProbe()
         self.connect_calls: list[str] = []
 
     def connect(self, sch_path: str = "") -> bool:
@@ -1240,12 +1250,15 @@ class _FakeKiCadBridge:
         return self.connect_ok
 
     def probe_net(self, name: str) -> bool:
+        self._probe.last_error = None if self.probe_net_ok else self.probe_error
         return self.probe_net_ok
 
     def probe_part(self, ref: str, pin: str | None = None) -> bool:
+        self._probe.last_error = None if self.probe_part_ok else self.probe_error
         return self.probe_part_ok
 
     def clear_probe(self) -> bool:
+        self._probe.last_error = None if self.clear_ok else self.probe_error
         return self.clear_ok
 
     def get_status(self) -> dict:
@@ -1300,12 +1313,34 @@ class TestKiCadSessionCommands:
     def test_kicad_probe_net_maps_false_to_error(self, monkeypatch):
         e = _fresh_executor()
         fake = _install_fake_kicad(
-            monkeypatch, e, _FakeKiCadBridge(probe_net_ok=False)
+            monkeypatch,
+            e,
+            _FakeKiCadBridge(
+                probe_net_ok=False,
+                probe_error="no net named 'TYPO' in the open schematic",
+            ),
         )
-        body = e.run_sync("kicad_probe_net('AC_N')")["result"]
+        # A successful connect() clears the bridge's IPC error; the reason
+        # must come from the probe, not from stale connection state.
+        fake._last_ipc_error = None
+        body = e.run_sync("kicad_probe_net('TYPO')")["result"]
         assert body["status"] == "error", body
         assert "KiCad bridge" in body["message"], body
-        assert fake._last_ipc_error in body["message"], body
+        assert "no net named 'TYPO'" in body["message"], body
+        assert "no IPC session" not in body["message"], body
+
+    def test_kicad_probe_falls_back_to_ipc_error(self, monkeypatch):
+        """Without a probe reason, the bridge's last IPC error is surfaced."""
+        e = _fresh_executor()
+        fake = _install_fake_kicad(
+            monkeypatch,
+            e,
+            _FakeKiCadBridge(probe_net_ok=False, probe_error=None),
+        )
+        fake._last_ipc_error = "socket refused the connection"
+        body = e.run_sync("kicad_probe_net('AC_N')")["result"]
+        assert body["status"] == "error", body
+        assert "socket refused the connection" in body["message"], body
 
     def test_kicad_probe_net_maps_true_to_ok(self, monkeypatch):
         e = _fresh_executor()

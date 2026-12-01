@@ -62,17 +62,23 @@ def _bridge_status(sent: bool, ok_detail: str) -> dict:
 def _kicad_bridge_status(bridge, sent: bool, ok_detail: str) -> dict:
     """Map a KiCad cross-probe result onto the session-API status dict.
 
-    The bridge reports why the last IPC attempt failed in ``_last_ipc_error``;
-    include it so a probe that never reached Eeschema is distinguishable from
-    one KiCad rejected.
+    Eeschema rejections are recorded by the probe (``_probe.last_error``);
+    only when the probe has no reason do we fall back to the bridge's last
+    IPC error. A stale IPC error after a successful connect would otherwise
+    disguise the actionable cause (e.g. "no net named 'TYPO'").
     """
     if sent:
         return {"status": "ok", "message": ok_detail}
-    reason = getattr(bridge, "_last_ipc_error", None) or "no IPC session is attached"
-    return {
-        "status": "error",
-        "message": f"KiCad bridge did not acknowledge the command: {reason}",
-    }
+    probe = getattr(bridge, "_probe", None)
+    reason = getattr(probe, "last_error", None) or getattr(
+        bridge, "_last_ipc_error", None
+    )
+    if reason:
+        return {
+            "status": "error",
+            "message": f"KiCad bridge did not acknowledge the command: {reason}",
+        }
+    return {"status": "error", "message": "KiCad did not acknowledge the command"}
 
 
 # Display modes understood by the MC renderer; keep in sync with the mode
