@@ -2,7 +2,7 @@
 
 pqwave integrates with KiCad Eeschema through a connect-and-simulate workflow. This guide covers the integration features and walks through real analysis workflows.
 
-> **No KiCad source modifications required.** Everything works with pre-built KiCad binaries (version 8.0+). KiCad 10+ with IPC API and kicad-python enables back-annotation (stamping simulation values onto the schematic).
+> **No KiCad source modifications required.** Simulation works with pre-built KiCad binaries (version 8.0+). KiCad 10.99 with the KiCad API enabled and kicad-python installed adds cross-probe (highlight nets, parts and pins in Eeschema) and back-annotation (stamping simulation values onto the schematic).
 
 ## Table of Contents
 
@@ -14,7 +14,7 @@ pqwave integrates with KiCad Eeschema through a connect-and-simulate workflow. T
 - [Session API Commands](#session-api-commands)
 
 ### Part 2 — Setup and Worked Tutorials
-- [IPC API Setup (KiCad 10+)](#ipc-api-setup-kicad-10)
+- [IPC API Setup (KiCad 10.99+)](#ipc-api-setup-kicad-10)
 - [Example Overview](#example-overview)
 - [Example 1: Full-Wave Bridge Rectifier](#example-1-full-wave-bridge-rectifier)
 - [Example 3: BJT Pin Fix Verification](#example-3-bjt-pin-fix-verification)
@@ -41,14 +41,23 @@ User edits .kicad_sch                  (selects .kicad_sch file)
                                          ngspice -b -r result.raw
 Saves (Ctrl+S) ──► manual re-sim ──►   Loads, displays ALL signals
 
-KiCad 10+ with IPC API:
-  DC Annotate  ◄────────────────────   Stamps DC op values as text
-  Cursor XA/B  ◄────────────────────   Live value at cursor position
+KiCad 10.99 with the KiCad API enabled:
+  HighlightNets    ◄────────────────   Select a net (cross-probe)
+  SyncSelection    ◄────────────────   Select a part or pin (cross-probe)
+  DC Annotate      ◄────────────────   Stamps DC op values as text
+  Cursor XA/B      ◄────────────────   Live value at cursor position
 ```
 
 pqwave runs the simulation externally via ngspice and loads the results for analysis. Use **Simulate Now** to re-run after schematic changes.
 
-> **Integration levels:** This guide describes the Level 1 integration — simulation pipeline + back-annotation. Cross-probe (highlighting nets/components in KiCad from pqwave) requires upstream KiCad API additions and is not yet available without C++ changes. See the [lessons-learned](lessons-learned.md) for details.
+> **Cross-probe (KiCad 10.99):** pqwave drives Eeschema's `HighlightNets` and
+> `SyncSelection` API handlers, so a net, a symbol or a single pin can be
+> selected in Eeschema from pqwave's UI or Session API. The probe resolves every
+> target against the open schematic before sending — KiCad answers `CPS_OK` even
+> for unknown targets (an unknown net silently clears the highlight), so the
+> bridge treats its own lookup as the source of truth. Clearing sends an empty
+> `SyncSelection` and an empty `HighlightNets`. Earlier KiCad releases do not
+> register these handlers; the bridge requires 10.99 or newer over IPC.
 
 The netlist post-processor fixes four known KiCad export issues automatically:
 
@@ -77,7 +86,7 @@ The KiCad Bridge processes schematics through a three-stage pipeline:
 | Netlist fix: diode pins | `true` | Swap diode pin order to SPICE convention |
 | Netlist fix: BJT/MOSFET pins | `true` | Reorder transistor pins to SPICE convention |
 
-**IPC back-annotation** requires KiCad 10+ with IPC API enabled and kicad-python installed. See [IPC API Setup](#ipc-api-setup-kicad-10).
+**IPC cross-probe and back-annotation** require KiCad 10.99 or newer with the KiCad API enabled and kicad-python installed. See [IPC API Setup](#ipc-api-setup-kicad-10).
 
 ### Netlist Post-Processor
 
@@ -125,7 +134,36 @@ KiCad writes schematic text directives in visual order (left-to-right on the she
 
 **Disable individual fixes** via settings if you have manually corrected your schematic or symbol libraries.
 
-### Back-Annotation
+### Cross-Probe / Back-Annotation
+
+#### Cross-Probe
+
+**What it is:** Cross-probe selects the signal you are looking at in pqwave inside the open Eeschema document. Three targets are supported:
+
+| Target | Command sent | UI | Session API |
+|--------|--------------|----|-------------|
+| Net | `HighlightNets(net_name=[...])` | **File > KiCad Bridge > Cross-Probe > Probe Selected Net** | `kicad_probe_net(name)` |
+| Part | `SyncSelection` with a footprint selection | same submenu, part name | `kicad_probe_part(ref)` |
+| Pin | `SyncSelection` with a pad selection | same submenu, `ref pin` | `kicad_probe_part(ref, pin)` |
+| Clear | empty `SyncSelection` + empty `HighlightNets` | **File > KiCad Bridge > Cross-Probe > Clear Highlight** | `kicad_clear()` |
+
+**Resolution before sending:** KiCad's handlers answer `CPS_OK` even when the
+target does not exist, so the bridge resolves every target against the open
+schematic first and returns `False` without sending anything when the lookup
+fails:
+
+- **Nets** — case-insensitive. An exact match wins; otherwise a net whose name
+  starts with the query matches only if the next character is non-alphanumeric
+  (`AC_P` matches `AC_P/VDD`, never `AC_PX`).
+- **Parts** — exact reference first, then a case-insensitive pass.
+- **Pins** — matched by pin name first, then by pin number.
+
+**Requirements:** KiCad 10.99 or newer with the KiCad API enabled (see
+[IPC API Setup](#ipc-api-setup-kicad-10)). Cross-probe is independent of
+simulation: a bridge connected for file-based simulation can have `has_ipc`
+false, in which case the probe commands return `False` with a status message.
+
+#### Back-Annotation
 
 **What it is:** Back-annotation stamps simulation results onto the KiCad schematic as text. Two modes are available:
 
@@ -133,12 +171,12 @@ KiCad writes schematic text directives in visual order (left-to-right on the she
 
 2. **Cursor back-annotation** (automatic) — when you move cursor A or B on a trace in pqwave, the trace value at that cursor position is stamped onto the schematic as a single text item. Debounced at 250ms.
 
-Both modes require KiCad 10+ with IPC API enabled and kicad-python installed.
+Both modes require KiCad 10.99 or newer with the KiCad API enabled and kicad-python installed.
 
-**How it works:** pqwave communicates with KiCad Eeschema via the IPC API (KiCad 10+). Schematic text items are created via `CreateItems` and updated in-place via `UpdateItems`, preserving any user-applied repositioning.
+**How it works:** pqwave communicates with KiCad Eeschema via the IPC API. Schematic text items are created via `CreateItems` and updated in-place via `UpdateItems`, preserving any user-applied repositioning.
 
 **Requirements:**
-- KiCad 10 or newer with IPC API enabled (Preferences → Plugins → Enable IPC API Server)
+- KiCad 10.99 or newer with the KiCad API enabled (Preferences → Plugins → Enable KiCad API)
 - `kicad-python` (`kipy`) installed in your pqwave Python environment
 - See [IPC API Setup](#ipc-api-setup-kicad-10) for detailed setup instructions
 
@@ -152,9 +190,17 @@ All KiCad Bridge operations are available through the Session API.
 
 | Command | Signature | Description |
 |---------|-----------|-------------|
-| `kicad_connect` | `kicad_connect(path)` | Connect to a .kicad_sch file. |
+| `kicad_connect` | `kicad_connect(path=None)` | Connect to a .kicad_sch file, or to the schematic already open in Eeschema when no path is given. |
 | `kicad_simulate` | `kicad_simulate(sch_path=None)` | Run export → post-process → ngspice → load. Uses connected path if none given. |
 | `kicad_disconnect` | `kicad_disconnect()` | Disconnect from the schematic. |
+
+**Cross-Probe (requires the KiCad API, 10.99+):**
+
+| Command | Signature | Description |
+|---------|-----------|-------------|
+| `kicad_probe_net` | `kicad_probe_net(name)` | Highlight a net in Eeschema. Returns `status: ok`, or `status: error` with the reason when the net cannot be resolved. |
+| `kicad_probe_part` | `kicad_probe_part(ref, pin=None)` | Select a symbol, or one of its pins, in Eeschema. Pin may be a name or number. |
+| `kicad_clear` | `kicad_clear()` | Clear the Eeschema selection and net highlight. |
 
 **Back-Annotation (requires IPC API):**
 
@@ -163,10 +209,11 @@ All KiCad Bridge operations are available through the Session API.
 | `kicad_annotate_dc` | `kicad_annotate_dc(voltages=None)` | Stamp DC operating-point values as schematic text. Auto-collects from active panel if no dict given. |
 | `kicad_clear_annotations` | `kicad_clear_annotations()` | Remove all back-annotation text from schematic. |
 
-**Configuration:**
+**Configuration and status:**
 
 | Command | Signature | Description |
 |---------|-----------|-------------|
+| `kicad_status` | `kicad_status()` | Report connection state: `connected`, `path`, `kicad_cli`, `can_simulate`, `has_ipc`, `socket`, `version`. |
 | `kicad_config` | `kicad_config(key, value=None)` | Get or set bridge configuration. Keys: `kicad_cli`. |
 
 ---
@@ -185,40 +232,72 @@ Every tutorial starts from a `.kicad_sch` file in `docs/kicad/examples/`. Open i
 **Prerequisites:**
 - KiCad 8.0+ with `kicad-cli` in PATH
 - ngspice 42+ in PATH
-- KiCad 10+ with IPC API and kicad-python for back-annotation
+- KiCad 10.99+ with the KiCad API and kicad-python for cross-probe and back-annotation
 - pqwave installed
 
 ---
 
-## IPC API Setup (KiCad 10+)
+## IPC API Setup (KiCad 10.99+)
 
-pqwave supports the KiCad IPC API for back-annotation (stamping simulation
-values onto the schematic as text).  This requires KiCad 10 or newer with the
-IPC API server enabled.
+pqwave uses the KiCad IPC API for cross-probe (net/part/pin selection) and
+back-annotation (stamping simulation values onto the schematic as text).  This
+requires **KiCad 10.99 or newer** with the KiCad API server enabled.
 
 ### Prerequisites
 
-1. **KiCad 10 or newer** installed and running
-2. **IPC API enabled** in KiCad:
+1. **KiCad 10.99 or newer** installed and running.
+
+2. **Enable the KiCad API** — it is **off by default**:
    - Open KiCad → Preferences → Plugins
-   - Check "Enable IPC API Server"
+   - Check **Enable KiCad API**
    - Restart KiCad
-3. **kicad-python** installed in your pqwave Python environment:
 
-   **Option A — install from Git (recommended):**
+   The server creates its socket at `/tmp/kicad/api.sock` (or, for a second
+   KiCad process such as a standalone `eeschema` alongside the project
+   manager, `/tmp/kicad/api-<pid>.sock`).  pqwave discovers the socket in
+   this order: `$KICAD_API_SOCKET` if set, then `api.sock`, then every
+   `api-*.sock`; it attaches to the first that has a schematic open.
+
+3. **kicad-python** (`kipy`) installed in your pqwave Python environment.
+   PyPI's 0.7.1 is too old (no schematic support); install from Git with the
+   local KiCad source as the `kicad` submodule.  This is the recipe used for
+   the 10.99 build:
+
    ```bash
-   pip install git+https://gitlab.com/kicad/code/kicad-python.git
+   git clone https://gitlab.com/kicad/code/kicad-python.git ~/Apps/kicad-python.git
+   cd ~/Apps/kicad-python.git
+
+   # The clone leaves `kicad` as an uninitialised submodule (an empty
+   # directory).  Replace it with a real directory that points at the KiCad
+   # source checkout the build is matched against:
+   rmdir kicad 2>/dev/null || rm -rf kicad
+   mkdir kicad
+   ln -s ~/Apps/kicad.git/api kicad/api
+   printf 'gitdir: %s\n' "$HOME/Apps/kicad.git/.git" > kicad/.git
+
+   uv pip install -e .
    ```
 
-   **Option B — build from local source:**
+   The `api` symlink exposes KiCad's `.proto` files; the `.git` file makes
+   the directory a valid worktree of the KiCad repository so upstream tooling
+   can identify the revision.  The package build pins `protoc-wheel-0==29`
+   (protobuf 5.29.6), which matches the protos generated by the 10.99 source
+   tree — a mismatched `protoc`/protobuf pair fails at import time.
+
+4. **Source-install library path.**  A KiCad built from source keeps its
+   shared libraries in `<prefix>/lib` without installing a loader
+   configuration, so its binaries need:
+
    ```bash
-   cd /path/to/kicad-python
-   git submodule update --init
-   pip install -e .
+   export LD_LIBRARY_PATH=~/Apps/kicad/lib:$LD_LIBRARY_PATH
    ```
 
-   The kicad-python version must match your KiCad version.  Building from
-   source with the matching kicad submodule ensures API compatibility.
+   This is needed to start `eeschema` itself.  For netlist export, pqwave
+   handles it automatically: when the resolved `kicad-cli` lives in a prefix
+   whose `lib/` contains `libkigal.so`/`libkicommon.so`, the bridge adds that
+   directory to `LD_LIBRARY_PATH` **for the kicad-cli subprocess only**.
+   The rest of pqwave and ngspice are unaffected, and `os.environ` is not
+   modified.
 
 ### Verifying the Setup
 
@@ -232,8 +311,8 @@ If you see `kicad-python OK`, you're ready.
 ### Connection Status
 
 The KiCad control bar shows the connection state:
-- **Green**: Connected to schematic, IPC available (back-annotation ready)
-- **Green**: Connected to schematic, IPC unavailable (simulation only)
+- **Green IPC ✓**: Connected to schematic, IPC available (cross-probe and back-annotation ready)
+- **Green IPC ✗**: Connected to schematic, IPC unavailable (simulation only)
 - **Gray**: Not connected
 
 ### Troubleshooting
@@ -241,26 +320,29 @@ The KiCad control bar shows the connection state:
 | Problem | Solution |
 |---------|----------|
 | "kicad-python is required" | Install kicad-python (see above). |
-| "Annotation skipped — IPC API not available" | Check KiCad is running with IPC API enabled. Preferences → Plugins → Enable IPC API Server. Restart KiCad. |
+| "Annotation skipped — IPC API not available" | Check KiCad is running with the KiCad API enabled. Preferences → Plugins → Enable KiCad API. Restart KiCad. |
 | "cannot import name 'SchematicText'" | Your kicad-python is too old (0.7.1 from PyPI). Upgrade from Git or build from source. |
-| "IPC API connection failed" | Check `/tmp/kicad/api.sock` exists. Verify KiCad is running. |
-| "Connection refused" | KiCad may not have the API server enabled. See above. |
+| "no KiCad API socket found" | The KiCad API is off by default. Enable it in Preferences → Plugins. |
+| "Connection refused" | KiCad may not have the API server enabled, or an old socket file is stale. See above. |
+| A standalone `eeschema` is not found | It has its own socket (`/tmp/kicad/api-<pid>.sock`); pqwave scans `api-*.sock` after `api.sock`. |
+| "KiCad 10.x is too old" | Cross-probe and back-annotation require 10.99 or newer. |
 
 ### Workflow (IPC API, Recommended)
 
-1. Open your schematic in **KiCad 10+** (IPC API enabled)
-2. In pqwave: **File → KiCad Bridge → Watch Schematic...**
-3. Select your `.kicad_sch` file
-4. pqwave connects to KiCad via IPC API, exports the SPICE netlist,
-   post-processes it, and runs ngspice
-5. The `.raw` results load automatically
-6. **Cross-probe**: click a trace → right-click "Probe in KiCad" →
-   the net highlights in Eeschema
+1. Open your schematic in **KiCad 10.99+** with the KiCad API enabled
+2. In pqwave: **File → KiCad Bridge → Connect**
+3. Select your `.kicad_sch` file (or connect without a path to attach to the
+   document already open in Eeschema)
+4. Click **Simulate Now**: pqwave exports the SPICE netlist, post-processes
+   it, runs ngspice, and loads the `.raw` results
+5. **Cross-probe**: with a trace selected (or visible), choose
+   **File → KiCad Bridge → Cross-Probe → Probe Selected Net**; the net
+   highlights in Eeschema.  **Clear Highlight** removes the selection.
 
 ### Workflow (kicad-cli Fallback)
 
-1. Same as above, but without cross-probe capability
-2. The control bar shows orange "kicad-cli fallback"
+1. Same as above, but without IPC: cross-probe and back-annotation are unavailable
+2. The control bar shows "IPC ✗"
 3. Netlist export and simulation still work
 
 ---
@@ -269,7 +351,7 @@ The KiCad control bar shows the connection state:
 
 A simple circuit with a common but silently-breaking KiCad export bug. The pipeline catches and fixes diode pin ordering, turning a wrong negative output into the correct rectified waveform.
 
-**Start here:** Open `docs/kicad/examples/bridge/bridge.kicad_sch` in KiCad Eeschema.
+**Start here:** Open `docs/kicad/examples/bridge.kicad_sch` in KiCad Eeschema.
 
 **Circuit:**
 - V1: 100 V, 100 Hz sinusoidal AC source
@@ -282,14 +364,14 @@ A simple circuit with a common but silently-breaking KiCad export bug. The pipel
 #### Step 1: Set Up and Simulate
 
 1. In pqwave: **File > KiCad Bridge > Connect**.
-2. Select **`docs/kicad/examples/bridge/bridge.kicad_sch`**.
+2. Select **`docs/kicad/examples/bridge.kicad_sch`**.
 3. The bridge status bar shows: **KiCad: bridge.kicad_sch** (green).
 4. Click **Simulate Now**.
 5. The pipeline runs and loads results.
 
 **Or via API:**
 ```python
-api.kicad_connect("docs/kicad/examples/bridge/bridge.kicad_sch")
+api.kicad_connect("docs/kicad/examples/bridge.kicad_sch")
 api.kicad_simulate()
 ```
 
@@ -442,7 +524,7 @@ api.kicad_config("fix_bjt_pins", False)
 
 ### Annotation skipped — IPC API not available
 
-1. Verify KiCad 10+ is running with IPC API enabled: Preferences → Plugins → Enable IPC API Server. Restart KiCad.
+1. Verify KiCad 10.99+ is running with the KiCad API enabled: Preferences → Plugins → Enable KiCad API. Restart KiCad.
 2. Verify `kicad-python` is installed: `python -c "import kipy; print('kicad-python OK')"`.
 3. If you see `cannot import name 'SchematicText'`, your kicad-python is too old (0.7.1). Upgrade from Git or build from source.
 4. Check the KiCad control bar — it shows "IPC ✓" when the API is available.

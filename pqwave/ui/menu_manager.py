@@ -245,7 +245,7 @@ class MenuManager:
         # KiCad Bridge submenu
         kicad_menu = QMenu("KiCad Bridge", self.parent)
 
-        kicad_connect_action = QAction("Connect...", self.parent)
+        kicad_connect_action = QAction("Connect", self.parent)
         kicad_connect_action.triggered.connect(
             self.callbacks.get("kicad_connect", lambda: None)
         )
@@ -256,6 +256,12 @@ class MenuManager:
             self.callbacks.get("kicad_simulate", lambda: None)
         )
         kicad_menu.addAction(kicad_sim_action)
+
+        kicad_disconn_action = QAction("Disconnect", self.parent)
+        kicad_disconn_action.triggered.connect(
+            self.callbacks.get("kicad_disconnect", lambda: None)
+        )
+        kicad_menu.addAction(kicad_disconn_action)
 
         kicad_menu.addSeparator()
 
@@ -273,11 +279,18 @@ class MenuManager:
 
         kicad_menu.addSeparator()
 
-        kicad_disconn_action = QAction("Disconnect", self.parent)
-        kicad_disconn_action.triggered.connect(
-            self.callbacks.get("kicad_disconnect", lambda: None)
+        kicad_cross_probe_menu = QMenu("Cross-Probe", self.parent)
+        kicad_probe_action = QAction("Probe Selected Net", self.parent)
+        kicad_probe_action.triggered.connect(
+            self.callbacks.get("kicad_probe_net", lambda: None)
         )
-        kicad_menu.addAction(kicad_disconn_action)
+        kicad_cross_probe_menu.addAction(kicad_probe_action)
+        kicad_clear_probe_action = QAction("Clear Highlight", self.parent)
+        kicad_clear_probe_action.triggered.connect(
+            self.callbacks.get("kicad_clear", lambda: None)
+        )
+        kicad_cross_probe_menu.addAction(kicad_clear_probe_action)
+        kicad_menu.addMenu(kicad_cross_probe_menu)
 
         file_menu.addMenu(kicad_menu)
 

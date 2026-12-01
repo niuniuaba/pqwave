@@ -22,7 +22,7 @@ import numpy as np
 # Project root for test data file resolution
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-from pqwave.session.api import get_command_registry
+from pqwave.session.api import SessionAPI, get_command_registry
 from pqwave.models.state import ApplicationState
 from pqwave.ui.repl import ReplExecutor
 
@@ -183,6 +183,17 @@ COMMAND_SPECS = {
     "lepton_annotate_dc": {"needs": "bridge", "valid_call": "lepton_annotate_dc({})"},
     "lepton_clear_annotations": {"needs": "bridge", "valid_call": "lepton_clear_annotations()"},
     "lepton_simulate":   {"needs": "bridge", "valid_call": "lepton_simulate(sch_path=None)"},
+    # kicad bridge / cross-probe (no bridge connected -> graceful error dicts)
+    "kicad_connect":         {"needs": "none",   "valid_call": "kicad_connect(path=None)"},
+    "kicad_disconnect":      {"needs": "none",   "valid_call": "kicad_disconnect()"},
+    "kicad_simulate":        {"needs": "bridge", "valid_call": "kicad_simulate(sch_path=None)"},
+    "kicad_probe_net":       {"needs": "bridge", "valid_call": "kicad_probe_net('AC_N')"},
+    "kicad_probe_part":      {"needs": "bridge", "valid_call": "kicad_probe_part('D3', pin='1')"},
+    "kicad_clear":           {"needs": "bridge", "valid_call": "kicad_clear()"},
+    "kicad_annotate_dc":     {"needs": "bridge", "valid_call": "kicad_annotate_dc({})"},
+    "kicad_clear_annotations": {"needs": "bridge", "valid_call": "kicad_clear_annotations()"},
+    "kicad_status":          {"needs": "none",   "valid_call": "kicad_status()"},
+    "kicad_config":          {"needs": "none",   "valid_call": "kicad_config('kicad_cli')"},
 }
 
 
@@ -1206,3 +1217,208 @@ class TestXschemBridgeCommands:
         got = e.run_sync("xschem_config('port')")
         assert got["ok"] is True, got
         assert "result" in got
+
+
+# ======================================================================
+# kicad bridge commands
+# ======================================================================
+
+
+class _FakeKiCadProbe:
+    """Mirrors KiCadProbe: each command resets then records ``last_error``."""
+
+    def __init__(self):
+        self.last_error: str | None = None
+
+
+class _FakeKiCadBridge:
+    """Minimal KiCadBridge stand-in; records calls and returns fixed results."""
+
+    def __init__(
+        self,
+        *,
+        connect_ok: bool = True,
+        probe_net_ok: bool = True,
+        probe_part_ok: bool = True,
+        clear_ok: bool = True,
+        probe_error: str | None = "no net named 'AC_N' in the open schematic",
+    ):
+        self.connect_ok = connect_ok
+        self.probe_net_ok = probe_net_ok
+        self.probe_part_ok = probe_part_ok
+        self.clear_ok = clear_ok
+        self.probe_error = probe_error
+        self.connected_path: str | None = None
+        self._last_ipc_error = "no KiCad IPC session is attached"
+        self._probe = _FakeKiCadProbe()
+        self.connect_calls: list[str] = []
+
+    def connect(self, sch_path: str = "") -> bool:
+        self.connect_calls.append(sch_path)
+        if self.connect_ok:
+            self.connected_path = sch_path or "/tmp/open_in_eeschema.kicad_sch"
+        return self.connect_ok
+
+    def probe_net(self, name: str) -> bool:
+        self._probe.last_error = None if self.probe_net_ok else self.probe_error
+        return self.probe_net_ok
+
+    def probe_part(self, ref: str, pin: str | None = None) -> bool:
+        self._probe.last_error = None if self.probe_part_ok else self.probe_error
+        return self.probe_part_ok
+
+    def clear_probe(self) -> bool:
+        self._probe.last_error = None if self.clear_ok else self.probe_error
+        return self.clear_ok
+
+    def get_status(self) -> dict:
+        return {
+            "connected": self.connected_path is not None,
+            "path": self.connected_path,
+            "kicad_cli": "/usr/bin/kicad-cli",
+            "can_simulate": self.connected_path is not None,
+            "has_ipc": self.connect_ok,
+            "socket": None,
+            "version": None,
+        }
+
+
+def _install_fake_kicad(monkeypatch, executor, fake):
+    monkeypatch.setattr(executor._session, "_get_kicad_bridge", lambda: fake)
+    return fake
+
+
+class TestKiCadSessionCommands:
+    """The KiCad commands must be callable from the REPL and map results."""
+
+    def test_kicad_connect_without_path_returns_error_when_no_ipc(self, monkeypatch):
+        e = _fresh_executor()
+        fake = _install_fake_kicad(
+            monkeypatch, e, _FakeKiCadBridge(connect_ok=False)
+        )
+        res = e.run_sync("kicad_connect(path=None)")
+        assert res["ok"] is True, res
+        body = res["result"]
+        assert body["status"] == "error", body
+        # No explicit path means "attach to whatever Eeschema has open".
+        assert fake.connect_calls == [""]
+        assert fake._last_ipc_error in body["message"], body
+
+    def test_kicad_connect_with_path_reports_ipc_and_simulation(
+        self, monkeypatch, tmp_path
+    ):
+        sch = tmp_path / "demo.kicad_sch"
+        sch.write_text("(kicad_sch)")
+        e = _fresh_executor()
+        fake = _install_fake_kicad(monkeypatch, e, _FakeKiCadBridge())
+        res = e.run_sync(f"kicad_connect(path={str(sch)!r})")
+        assert res["ok"] is True, res
+        body = res["result"]
+        assert body["status"] == "ok", body
+        assert body["path"] == str(sch)
+        assert body["ipc"] is True
+        assert body["can_simulate"] is True
+        assert fake.connect_calls == [str(sch)]
+
+    def test_kicad_probe_net_maps_false_to_error(self, monkeypatch):
+        e = _fresh_executor()
+        fake = _install_fake_kicad(
+            monkeypatch,
+            e,
+            _FakeKiCadBridge(
+                probe_net_ok=False,
+                probe_error="no net named 'TYPO' in the open schematic",
+            ),
+        )
+        # A successful connect() clears the bridge's IPC error; the reason
+        # must come from the probe, not from stale connection state.
+        fake._last_ipc_error = None
+        body = e.run_sync("kicad_probe_net('TYPO')")["result"]
+        assert body["status"] == "error", body
+        assert "KiCad bridge" in body["message"], body
+        assert "no net named 'TYPO'" in body["message"], body
+        assert "no IPC session" not in body["message"], body
+
+    def test_kicad_probe_falls_back_to_ipc_error(self, monkeypatch):
+        """Without a probe reason, the bridge's last IPC error is surfaced."""
+        e = _fresh_executor()
+        fake = _install_fake_kicad(
+            monkeypatch,
+            e,
+            _FakeKiCadBridge(probe_net_ok=False, probe_error=None),
+        )
+        fake._last_ipc_error = "socket refused the connection"
+        body = e.run_sync("kicad_probe_net('AC_N')")["result"]
+        assert body["status"] == "error", body
+        assert "socket refused the connection" in body["message"], body
+
+    def test_kicad_probe_net_maps_true_to_ok(self, monkeypatch):
+        e = _fresh_executor()
+        _install_fake_kicad(monkeypatch, e, _FakeKiCadBridge())
+        body = e.run_sync("kicad_probe_net('AC_N')")["result"]
+        assert body["status"] == "ok", body
+        assert "AC_N" in body["message"]
+
+    def test_kicad_status_includes_connected_and_ipc(self, monkeypatch):
+        e = _fresh_executor()
+        _install_fake_kicad(monkeypatch, e, _FakeKiCadBridge())
+        res = e.run_sync("kicad_status()")
+        assert res["ok"] is True, res
+        body = res["result"]
+        for key in ("connected", "has_ipc", "socket", "version"):
+            assert key in body, f"kicad_status() is missing {key!r}: {body}"
+
+    def test_kicad_probe_commands_delegate_in_gui_mode(self, monkeypatch):
+        """With a mutation callback set (GUI), probe commands must not build
+        a bridge of their own: the GUI bridge is the connected one."""
+        session = SessionAPI()
+        events = []
+        session.set_mutation_callback(
+            lambda action, **kwargs: events.append((action, kwargs))
+        )
+
+        def _fail():
+            raise AssertionError(
+                "GUI mode must not construct a SessionAPI bridge"
+            )
+
+        monkeypatch.setattr(session, "_get_kicad_bridge", _fail)
+
+        assert session.kicad_probe_net("AC_N") == {"status": "ok"}
+        assert session.kicad_probe_part("D3", pin="K") == {"status": "ok"}
+        assert session.kicad_clear() == {"status": "ok"}
+        assert events == [
+            ("kicad_probe_net", {"name": "AC_N"}),
+            ("kicad_probe_part", {"ref": "D3", "pin": "K"}),
+            ("kicad_clear", {}),
+        ]
+
+    def test_kicad_commands_report_missing_kipy(self, monkeypatch, tmp_path):
+        """A missing kipy must yield the install message, not a traceback."""
+        e = _fresh_executor()
+
+        def _raise():
+            raise ImportError("No module named 'kipy'")
+
+        monkeypatch.setattr(e._session, "_get_kicad_bridge", _raise)
+        expected = {
+            "status": "error",
+            "message": (
+                "kicad-python (kipy) is not installed; install kicad-python "
+                "matching KiCad 10.99 (see docs/kicad/guide.md)"
+            ),
+        }
+        sch = tmp_path / "demo.kicad_sch"
+        sch.write_text("(kicad_sch)")
+        calls = [
+            "kicad_status()",
+            "kicad_probe_net('AC_N')",
+            "kicad_probe_part('D3')",
+            "kicad_clear()",
+            "kicad_annotate_dc({})",
+            "kicad_clear_annotations()",
+            f"kicad_connect(path={str(sch)!r})",
+        ]
+        for command in calls:
+            body = e.run_sync(command)["result"]
+            assert body == expected, (command, body)

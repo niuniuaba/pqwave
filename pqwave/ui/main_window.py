@@ -868,6 +868,12 @@ class MainWindow(QMainWindow):
             self._on_kicad_disconnect()
         elif action == "kicad_simulate":
             self._on_kicad_simulate()
+        elif action == "kicad_probe_net":
+            self._on_kicad_probe_net(kwargs["name"])
+        elif action == "kicad_probe_part":
+            self._on_kicad_probe_part(kwargs["ref"], kwargs.get("pin"))
+        elif action == "kicad_clear":
+            self._on_kicad_clear_probe()
         elif action == "kicad_annotate_dc":
             self._on_kicad_annotate_dc(kwargs.get("voltages", {}))
         elif action == "kicad_clear_annotations":
@@ -1924,42 +1930,44 @@ class MainWindow(QMainWindow):
 
         If *sch_path* is given, connects to that file directly.
         Otherwise auto-detects the open schematic from Eeschema via IPC.
+
+        A missing ``kicad-cli`` only disables simulation: the IPC connection
+        is still attempted so cross-probe and annotation remain usable.
         """
         from pqwave.bridge.kicad.bridge import KiCadBridge
 
+        if sch_path and not os.path.isfile(sch_path):
+            self.chat_panel.append_output(f"[kicad] File not found: {sch_path}\n")
+            return
+
         if self._kicad_bridge is None:
-            self._kicad_bridge = KiCadBridge()
+            try:
+                self._kicad_bridge = KiCadBridge()
+            except ImportError as e:
+                self.chat_panel.append_output(
+                    f"[kicad] KiCad Python API (kipy) is not installed: {e}\n"
+                    "[kicad] Install kicad-python matching your KiCad version\n"
+                    "        to enable IPC (cross-probe and annotation).\n"
+                )
+                return
+
         self._setup_kicad_control_bar()
         # Update the control bar's bridge reference (may be new after disconnect)
         if self.kicad_control_bar is not None:
             self.kicad_control_bar._bridge = self._kicad_bridge
         self.kicad_control_bar.setVisible(True)
 
-        if sch_path and not os.path.isfile(sch_path):
-            self.chat_panel.append_output(f"[kicad] File not found: {sch_path}\n")
-            return
-
-        kicad_cli = self._kicad_bridge.detect_tool()
-        if not kicad_cli:
+        connected = self._kicad_bridge.connect(sch_path)
+        status = self._kicad_bridge.get_status()
+        if connected:
+            kicad_cli = status.get("kicad_cli") or "not found"
             self.chat_panel.append_output(
-                "[kicad] kicad-cli not found. Install KiCad 8.0+ and ensure\n"
-                "        kicad-cli is in your PATH.\n"
-            )
-            QMessageBox.warning(
-                self,
-                "kicad-cli Not Found",
-                "kicad-cli was not found.\n\n"
-                "Install KiCad 8.0+ or set the path in\n"
-                "Settings > External Converter Paths.",
-            )
-            return
-
-        if self._kicad_bridge.connect(sch_path):
-            self.chat_panel.append_output(
-                f"[kicad] Connected to {self._kicad_bridge.connected_path}\n"
+                f"[kicad] Connected to {status.get('path')}\n"
                 f"[kicad] kicad-cli: {kicad_cli}\n"
+                f"[kicad] Simulation: "
+                f"{'available' if status.get('can_simulate') else 'unavailable'}\n"
                 f"[kicad] IPC API: "
-                f"{'available' if self._kicad_bridge._has_ipc() else 'not available'}\n"
+                f"{'available' if status.get('has_ipc') else 'not available'}\n"
             )
             self.kicad_control_bar.refresh()
         else:
@@ -1980,6 +1988,7 @@ class MainWindow(QMainWindow):
         self._kicad_bridge = None
         self.chat_panel.append_output("[kicad] Disconnected.\n")
         if self.kicad_control_bar:
+            self.kicad_control_bar._bridge = None
             self.kicad_control_bar.refresh()
 
     def _on_kicad_simulate(self):
@@ -2075,6 +2084,94 @@ class MainWindow(QMainWindow):
         else:
             self.chat_panel.append_output(
                 "[kicad] Clear annotations skipped — IPC API not available.\n"
+            )
+
+    def _on_kicad_probe_net_selected(self):
+        """File > KiCad Bridge > Cross-Probe > Probe Selected Net."""
+        if self._kicad_bridge is None:
+            self.chat_panel.append_output(
+                "[kicad] Not connected. Use File > KiCad Bridge > Connect first.\n"
+            )
+            return
+
+        panel = self.panel_grid.get_active_panel()
+        trace = None
+        if panel is not None:
+            selected = panel.trace_manager.get_selected_traces()
+            if selected:
+                trace = selected[0][1]
+            else:
+                visible = [t for t in panel.trace_manager.state_traces if t.visible]
+                if visible:
+                    trace = visible[0]
+        if trace is None:
+            self.chat_panel.append_output(
+                "[kicad] No trace selected to probe.\n"
+            )
+            return
+
+        net = self._extract_net_name(trace.expression)
+        if self._kicad_bridge.probe_net(net):
+            self.chat_panel.append_output(f"[kicad] Probing net {net}.\n")
+        else:
+            self.chat_panel.append_output(f"[kicad] Probe failed for net {net}.\n")
+
+    def _kicad_failure_reason(self) -> str:
+        """Return the most actionable probe/IPC failure detail."""
+        if self._kicad_bridge is None:
+            return "not connected"
+        probe = getattr(self._kicad_bridge, "_probe", None)
+        return (
+            getattr(probe, "last_error", None)
+            or getattr(self._kicad_bridge, "_last_ipc_error", None)
+            or "IPC API not available"
+        )
+
+    def _on_kicad_probe_net(self, name: str):
+        """Cross-probe a named net (REPL/AI mutation or menu action)."""
+        if self._kicad_bridge is None:
+            self.chat_panel.append_output(
+                "[kicad] Not connected. Use File > KiCad Bridge > Connect first.\n"
+            )
+            return
+
+        if self._kicad_bridge.probe_net(name):
+            self.chat_panel.append_output(f"[kicad] Probing net {name}.\n")
+        else:
+            self.chat_panel.append_output(
+                f"[kicad] Probe failed for net {name}: "
+                f"{self._kicad_failure_reason()}.\n"
+            )
+
+    def _on_kicad_probe_part(self, ref: str, pin: str | None = None):
+        """Cross-probe a component or pin (REPL/AI mutation or menu action)."""
+        if self._kicad_bridge is None:
+            self.chat_panel.append_output(
+                "[kicad] Not connected. Use File > KiCad Bridge > Connect first.\n"
+            )
+            return
+
+        if self._kicad_bridge.probe_part(ref, pin):
+            label = f"{ref} pin {pin}" if pin else ref
+            self.chat_panel.append_output(f"[kicad] Probing component {label}.\n")
+        else:
+            label = f"{ref} pin {pin}" if pin else ref
+            self.chat_panel.append_output(
+                f"[kicad] Probe failed for component {label}: "
+                f"{self._kicad_failure_reason()}.\n"
+            )
+
+    def _on_kicad_clear_probe(self):
+        """File > KiCad Bridge > Cross-Probe > Clear Highlight."""
+        if self._kicad_bridge is None:
+            return
+
+        if self._kicad_bridge.clear_probe():
+            self.chat_panel.append_output("[kicad] Highlight cleared.\n")
+        else:
+            self.chat_panel.append_output(
+                "[kicad] Clear highlight skipped: "
+                f"{self._kicad_failure_reason()}.\n"
             )
 
     def _update_mc_control_display(self):
@@ -2701,6 +2798,8 @@ class MainWindow(QMainWindow):
             "kicad_simulate": self._on_kicad_simulate,
             "kicad_annotate_dc": self._on_kicad_annotate_dc,
             "kicad_clear_annotations": self._on_kicad_clear_annotations,
+            "kicad_probe_net": self._on_kicad_probe_net_selected,
+            "kicad_clear": self._on_kicad_clear_probe,
             "show_kicad_guide": self._show_kicad_guide,
             "qspice_run_simulation": self._on_qspice_run_simulation,
         }

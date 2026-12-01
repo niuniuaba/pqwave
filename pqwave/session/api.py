@@ -59,6 +59,34 @@ def _bridge_status(sent: bool, ok_detail: str) -> dict:
     }
 
 
+_KICAD_KIPY_MISSING = (
+    "kicad-python (kipy) is not installed; install kicad-python matching "
+    "KiCad 10.99 (see docs/kicad/guide.md)"
+)
+
+
+def _kicad_bridge_status(bridge, sent: bool, ok_detail: str) -> dict:
+    """Map a KiCad cross-probe result onto the session-API status dict.
+
+    Eeschema rejections are recorded by the probe (``_probe.last_error``);
+    only when the probe has no reason do we fall back to the bridge's last
+    IPC error. A stale IPC error after a successful connect would otherwise
+    disguise the actionable cause (e.g. "no net named 'TYPO'").
+    """
+    if sent:
+        return {"status": "ok", "message": ok_detail}
+    probe = getattr(bridge, "_probe", None)
+    reason = getattr(probe, "last_error", None) or getattr(
+        bridge, "_last_ipc_error", None
+    )
+    if reason:
+        return {
+            "status": "error",
+            "message": f"KiCad bridge did not acknowledge the command: {reason}",
+        }
+    return {"status": "error", "message": "KiCad did not acknowledge the command"}
+
+
 # Display modes understood by the MC renderer; keep in sync with the mode
 # choices offered by ui/mc_control_bar.py.
 MC_DISPLAY_MODES = ("spaghetti", "envelope", "single")
@@ -863,26 +891,55 @@ class SessionAPI:
             self._kicad_bridge = KiCadBridge()
         return self._kicad_bridge
 
-    def kicad_connect(self, path: str) -> dict:
-        """Connect to a KiCad schematic file for simulation.
+    def _kicad_bridge_or_error(self) -> tuple[Any, dict | None]:
+        """Return the cached bridge, or the user-facing kipy-absent error.
 
-        The schematic must exist and have a .kicad_sch extension.
-        kicad-cli must be available.
+        ``ipc.py`` imports kipy at module scope, so constructing the bridge
+        raises ``ImportError`` when kicad-python is missing. Commands must
+        report the install instructions instead of leaking the traceback.
         """
-        import os
+        try:
+            return self._get_kicad_bridge(), None
+        except ImportError:
+            return None, {"status": "error", "message": _KICAD_KIPY_MISSING}
 
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"Schematic not found: {path!r}")
-        if not path.lower().endswith(".kicad_sch"):
-            raise ValueError(
-                f"Expected a .kicad_sch file, got: " f"{os.path.splitext(path)[1]!r}"
-            )
+    def kicad_connect(self, path: str | None = None) -> dict:
+        """Connect to a KiCad schematic for simulation and cross-probe.
+
+        With an explicit *path* the schematic must exist and have a
+        .kicad_sch extension. Without one, the schematic open in Eeschema is
+        auto-detected over IPC; the call fails when no session can be
+        attached.
+        """
+        if path is not None:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Schematic not found: {path!r}")
+            if not path.lower().endswith(".kicad_sch"):
+                raise ValueError(
+                    f"Expected a .kicad_sch file, got: "
+                    f"{os.path.splitext(path)[1]!r}"
+                )
         if self._on_mutation:
             self._on_mutation("kicad_connect", path=path)
-        bridge = self._get_kicad_bridge()
-        bridge.connect(path)
-        self._kicad_connected_path = path
-        return {"status": "ok", "path": os.path.abspath(path)}
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
+        if not bridge.connect(path or ""):
+            reason = (
+                getattr(bridge, "_last_ipc_error", None)
+                or "no schematic was given and none was auto-detected"
+            )
+            return {"status": "error", "message": f"KiCad did not connect: {reason}"}
+        self._kicad_connected_path = (
+            getattr(bridge, "connected_path", None) or path
+        )
+        status = bridge.get_status()
+        return {
+            "status": "ok",
+            "path": self._kicad_connected_path,
+            "ipc": bool(status.get("has_ipc")),
+            "can_simulate": bool(status.get("can_simulate")),
+        }
 
     def kicad_simulate(self, sch_path: str | None = None) -> dict:
         """Run KiCad simulation pipeline: export → fix → ngspice → load.
@@ -898,7 +955,9 @@ class SessionAPI:
             raise FileNotFoundError(f"Schematic not found: {path!r}")
         if self._on_mutation:
             self._on_mutation("kicad_simulate", path=path)
-        bridge = self._get_kicad_bridge()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         result = bridge.simulate(path)
         if result.get("raw_file"):
             self.load(result["raw_file"])
@@ -914,6 +973,46 @@ class SessionAPI:
             self._on_mutation("kicad_disconnect")
         return {"status": "ok"}
 
+    def kicad_probe_net(self, name: str) -> dict:
+        """Cross-probe: highlight a net in Eeschema."""
+        if self._on_mutation:
+            self._on_mutation("kicad_probe_net", name=name)
+            return {"status": "ok"}
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
+        sent = bridge.probe_net(name)
+        return _kicad_bridge_status(bridge, sent, f"net {name!r} highlighted")
+
+    def kicad_probe_part(self, ref: str, pin: str | None = None) -> dict:
+        """Cross-probe: select a component or one of its pins in Eeschema."""
+        if self._on_mutation:
+            self._on_mutation("kicad_probe_part", ref=ref, pin=pin)
+            return {"status": "ok"}
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
+        sent = bridge.probe_part(ref, pin)
+        return _kicad_bridge_status(bridge, sent, f"component {ref!r} highlighted")
+
+    def kicad_clear(self) -> dict:
+        """Clear Eeschema's selection and net highlight."""
+        if self._on_mutation:
+            self._on_mutation("kicad_clear")
+            return {"status": "ok"}
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
+        sent = bridge.clear_probe()
+        return _kicad_bridge_status(bridge, sent, "highlights cleared")
+
+    def kicad_status(self) -> dict:
+        """Return the bridge connection status (connected, has_ipc, ...)."""
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
+        return bridge.get_status()
+
     def kicad_annotate_dc(self, voltages: dict[str, float] | None = None) -> dict:
         """Stamp DC operating-point voltages onto the schematic.
 
@@ -922,7 +1021,9 @@ class SessionAPI:
         """
         if self._on_mutation:
             self._on_mutation("kicad_annotate_dc", voltages=voltages)
-        bridge = self._get_kicad_bridge()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         path = getattr(self, "_kicad_connected_path", None)
         if path:
             bridge.connect(path)
@@ -943,7 +1044,9 @@ class SessionAPI:
         """Remove all back-annotation text from the schematic."""
         if self._on_mutation:
             self._on_mutation("kicad_clear_annotations")
-        bridge = self._get_kicad_bridge()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         path = getattr(self, "_kicad_connected_path", None)
         if path:
             bridge.connect(path)
@@ -959,6 +1062,10 @@ class SessionAPI:
 
     def kicad_config(self, key: str, value=None) -> dict:
         """Get or set KiCad bridge configuration.
+
+        ``ApplicationState._kicad_config`` is the canonical store (a dict);
+        ``KiCadBridge`` reads ``kicad_cli`` from it before falling back to
+        ``state.tool_paths`` and ``$PATH``.
 
         Supported keys:
           kicad_cli      — path to kicad-cli binary
@@ -3036,3 +3143,87 @@ def _cmd_lepton_clear_annotations(session: SessionAPI):
 )
 def _cmd_lepton_config(session: SessionAPI, key: str, value=None):
     return session.lepton_config(key, value)
+@api_command(
+    "kicad_connect",
+    "kicad_connect(path=None)",
+    "Connect to a KiCad schematic (explicit path or the open Eeschema document)",
+)
+def _cmd_kicad_connect(session: SessionAPI, path: str = None):
+    return session.kicad_connect(path)
+
+
+@api_command(
+    "kicad_disconnect", "kicad_disconnect()", "Disconnect from the KiCad bridge"
+)
+def _cmd_kicad_disconnect(session: SessionAPI):
+    return session.kicad_disconnect()
+
+
+@api_command(
+    "kicad_simulate",
+    "kicad_simulate(sch_path=None)",
+    "Run the KiCad simulation pipeline (export → fix → ngspice → load)",
+)
+def _cmd_kicad_simulate(session: SessionAPI, sch_path: str = None):
+    return session.kicad_simulate(sch_path)
+
+
+@api_command(
+    "kicad_probe_net",
+    "kicad_probe_net(name)",
+    "Cross-probe: highlight a net in Eeschema",
+)
+def _cmd_kicad_probe_net(session: SessionAPI, name: str):
+    return session.kicad_probe_net(name)
+
+
+@api_command(
+    "kicad_probe_part",
+    "kicad_probe_part(ref, pin=None)",
+    "Cross-probe: select a component or pin in Eeschema",
+)
+def _cmd_kicad_probe_part(session: SessionAPI, ref: str, pin: str = None):
+    return session.kicad_probe_part(ref, pin)
+
+
+@api_command(
+    "kicad_clear", "kicad_clear()", "Clear cross-probe selection in Eeschema"
+)
+def _cmd_kicad_clear(session: SessionAPI):
+    return session.kicad_clear()
+
+
+@api_command(
+    "kicad_annotate_dc",
+    "kicad_annotate_dc(voltages=None)",
+    "Back-annotate DC operating-point voltages onto the schematic",
+)
+def _cmd_kicad_annotate_dc(session: SessionAPI, voltages: dict = None):
+    return session.kicad_annotate_dc(voltages)
+
+
+@api_command(
+    "kicad_clear_annotations",
+    "kicad_clear_annotations()",
+    "Remove all back-annotation text from the schematic",
+)
+def _cmd_kicad_clear_annotations(session: SessionAPI):
+    return session.kicad_clear_annotations()
+
+
+@api_command(
+    "kicad_status",
+    "kicad_status()",
+    "Report KiCad bridge connection state (connected, has_ipc, ...)",
+)
+def _cmd_kicad_status(session: SessionAPI):
+    return session.kicad_status()
+
+
+@api_command(
+    "kicad_config",
+    "kicad_config(key, value=None)",
+    "Get or set KiCad bridge configuration",
+)
+def _cmd_kicad_config(session: SessionAPI, key: str, value=None):
+    return session.kicad_config(key, value)
