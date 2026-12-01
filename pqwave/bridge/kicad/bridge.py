@@ -61,12 +61,8 @@ class KiCadBridge(SchematicBridge):
         self._probe = KiCadProbe(self._ipc)
 
         # IPC back-annotation state (lazy-initialised)
-        self._kipy_kicad = None       # kipy.KiCad instance
-        self._kipy_client = None      # cached API client
-        self._cached_document = None  # DocumentSpecifier from get_schematic()
         self._last_ipc_error: str | None = None  # diagnostic for last IPC failure
-        self._last_ipc_fail_time: float | None = None  # rate-limit reconnects
-        self._dc_ids: dict[str, str] = {}  # net_name → KIID (DC annotate)
+        self._dc_ids: dict[str, str] = {}  # lower net name → KIID (DC annotate)
         self._cursor_ids: dict[str, tuple[str | None, int, int]] = {}  # lower → (KIID|None, x, y)
         self._net_positions_cache: dict[str, tuple[int, int]] | None = None
 
@@ -225,7 +221,7 @@ class KiCadBridge(SchematicBridge):
     def disconnect(self) -> bool:
         """Clear connection state and cursor annotation texts (full forget)."""
         self.clear_cursor_annotations(forget_positions=True)
-        self._disconnect_ipc()
+        self._net_positions_cache = None
         try:
             self._ipc.close()
         except Exception as e:
@@ -340,638 +336,454 @@ class KiCadBridge(SchematicBridge):
         return resolve_ngspice(self._ngspice)
 
     # ---- IPC back-annotation (KiCad 10+ with IPC API enabled) ----
+    # Text item geometry (nanometres).
+    _TEXT_SIZE_NM = 1_270_000  # 1.27 mm
+    _TEXT_STROKE_NM = 127_000  # 0.127 mm
+    _TEXT_OFFSET_NM = 2_540_000  # 2.54 mm below the label
+    _FALLBACK_X_NM = 10_000_000
+    _FALLBACK_Y_NM = -10_000_000
+    _LS_UNLOCKED = 1  # LockedState.LS_UNLOCKED
+    _HA_LEFT = 1  # TextAttributes.HA_LEFT
+    _VA_CENTER = 2  # TextAttributes.VA_CENTER
+
+    @staticmethod
+    def _proto_modules():
+        """Import the kipy protobuf modules through the IPC layer.
+
+        ``ipc.py`` is the only module allowed to import ``kipy``; a local
+        import also keeps file-based simulation usable without kipy.
+        """
+        from pqwave.bridge.kicad.ipc import (
+            base_types_pb2, editor_commands_pb2, kicad_types, schematic_types_pb2,
+        )
+        return base_types_pb2, editor_commands_pb2, kicad_types, schematic_types_pb2
 
     def _has_ipc(self) -> bool:
         """Check whether a KiCad IPC session is attached."""
         return self._ipc.connected
 
-    def _get_ipc_client(self):
-        """Get or create a kipy client connected to KiCad's IPC API.
+    def _item_header(self, base_types_pb2):
+        """Build an ItemHeader targeting the attached schematic document."""
+        header = base_types_pb2.ItemHeader()
+        document = self._ipc.document
+        if document is not None:
+            header.document.CopyFrom(document)
+        return header
 
-        Uses the KICAD_API_SOCKET environment variable if set,
-        otherwise defaults to /tmp/kicad/api.sock.
+    # ---- annotation text helpers ----
 
-        Stores the last error in ``self._last_ipc_error`` for diagnostics.
-        Rate-limits reconnection attempts to once per 30 seconds after failure.
+    def _make_text(self, schematic_types_pb2, kiid, x: int, y: int, value: str):
+        """Build a SchematicText annotation at ``(x, y)`` nm."""
+        text = schematic_types_pb2.SchematicText()
+        if kiid is not None:
+            text.id.value = kiid
+        text.locked = self._LS_UNLOCKED
+        text.exclude_from_sim = True
+        text.text.text = value
+        text.text.position.x_nm = x
+        text.text.position.y_nm = y
+        text.text.attributes.size.x_nm = self._TEXT_SIZE_NM
+        text.text.attributes.size.y_nm = self._TEXT_SIZE_NM
+        text.text.attributes.stroke_width.value_nm = self._TEXT_STROKE_NM
+        text.text.attributes.horizontal_alignment = self._HA_LEFT
+        text.text.attributes.vertical_alignment = self._VA_CENTER
+        return text
+
+    def _read_text_positions(self, kiids: list[str]) -> dict[str, tuple[int, int]]:
+        """Return ``KIID → (x, y)`` for the schematic texts that still exist.
+
+        KiCad omits missing items from the response and does not preserve
+        request order, so results are keyed by the item's own KIID.
         """
-        if self._kipy_client is not None:
-            return self._kipy_client
-
-        # Rate-limit reconnection: don't hammer the socket if KiCad is down
-        import time as _time
-        now = _time.monotonic()
-        if self._last_ipc_fail_time and (now - self._last_ipc_fail_time) < 30:
-            return None
-        self._last_ipc_fail_time = None
-
-        self._last_ipc_error = None
-
-        try:
-            import kipy
-        except ImportError as e:
-            self._last_ipc_error = f"kipy import failed: {e}"
-            self._last_ipc_fail_time = _time.monotonic()
-            _log.info("%s", self._last_ipc_error)
-            return None
-
-        socket_path = os.environ.get("KICAD_API_SOCKET", "/tmp/kicad/api.sock")
-        if not socket_path.startswith("ipc://"):
-            socket_path = f"ipc://{socket_path}"
-
-        try:
-            self._kipy_kicad = kipy.KiCad(
-                socket_path=socket_path, timeout_ms=3000
-            )
-            self._kipy_client = self._kipy_kicad._client
-
-            # Cache the DocumentSpecifier from the open schematic
-            # (needed for all CreateItems/UpdateItems/DeleteItems calls)
-            try:
-                sch = self._kipy_kicad.get_schematic()
-                self._cached_document = sch.document
-                _log.info("Got schematic document: %s", self._cached_document)
-            except Exception as e:
-                self._last_ipc_error = f"get_schematic() failed: {e}"
-                self._last_ipc_fail_time = _time.monotonic()
-                _log.warning("%s", self._last_ipc_error)
-                self._kipy_client = None
-                self._kipy_kicad = None
-                return None
-
-            self._last_ipc_fail_time = None
-            _log.info("Connected to KiCad IPC at %s", socket_path)
-            return self._kipy_client
-        except Exception as e:
-            self._last_ipc_error = f"IPC connect to {socket_path} failed: {e}"
-            self._last_ipc_fail_time = _time.monotonic()
-            _log.warning("%s", self._last_ipc_error)
-            return None
-
-    def _invalidate_ipc(self) -> None:
-        """Drop the cached IPC client so the next call reconnects."""
-        self._kipy_client = None
-        self._kipy_kicad = None
-        self._cached_document = None
-        self._net_positions_cache = None
-
-    def _disconnect_ipc(self):
-        """Release IPC connection and close underlying socket."""
-        if self._kipy_kicad is not None:
-            try:
-                if hasattr(self._kipy_kicad, 'close'):
-                    self._kipy_kicad.close()
-            except Exception as e:
-                _log.debug("IPC close error: %s", e)
-        if self._kipy_client is not None:
-            try:
-                if hasattr(self._kipy_client, 'close'):
-                    self._kipy_client.close()
-            except Exception as e:
-                _log.debug("IPC client close error: %s", e)
-        self._invalidate_ipc()
-
-    def _get_net_positions(self, net_names: list[str]) -> dict[str, tuple[int, int]]:
-        """Get (x_nm, y_nm) positions for annotation text placement.
-
-        Uses the net's global/hierarchical label position (the visual
-        anchor, matching xschem's lab_pin approach), falling back to
-        the bounding-box centre of wire/junction items.
-
-        Results are cached — label positions are static during a session.
-        Cache is cleared on disconnect.
-        """
-        client = self._get_ipc_client()
-        if client is None or self._kipy_kicad is None:
-            return {}
-
-        # Return cached positions for known nets; only query new ones
-        # Cache keys are always lowercase
-        cached: dict[str, tuple[int, int]] = {}
-        if self._net_positions_cache is not None:
-            to_query = []
-            for name in net_names:
-                lower = name.lower()
-                if lower in self._net_positions_cache:
-                    cached[name] = self._net_positions_cache[lower]
-                else:
-                    to_query.append(name)
-            if not to_query:
-                return cached
-            net_names = to_query
-        else:
-            self._net_positions_cache = {}
+        bt, ec, _kt, st = self._proto_modules()
+        request = ec.GetItemsById()
+        request.header.CopyFrom(self._item_header(bt))
+        for kiid in kiids:
+            request.items.add().value = kiid
+        response = self._ipc.send(request, ec.GetItemsResponse)
 
         positions: dict[str, tuple[int, int]] = {}
-        target_lower = {n.lower(): n for n in net_names}
-
-        # ---- Pass 1: label positions (visual anchor, like xschem lab_pin) ----
-        try:
-            from kipy.proto.common.commands.editor_commands_pb2 import (
-                GetItems, GetItemsResponse,
-            )
-            from kipy.proto.common.types import (  # noqa: F401
-                ItemHeader, KOT_SCH_GLOBAL_LABEL,
-                KOT_SCH_HIER_LABEL, KOT_SCH_LABEL,
-            )
-
-            hdr = ItemHeader()
-            hdr.document.CopyFrom(self._cached_document)
-            req = GetItems()
-            req.header.CopyFrom(hdr)
-            for label_type in [KOT_SCH_GLOBAL_LABEL, KOT_SCH_HIER_LABEL, KOT_SCH_LABEL]:
-                req.types.append(label_type)
-
-            resp = client.send(req, GetItemsResponse)
-
-            from kipy.proto.schematic.schematic_types_pb2 import (
-                GlobalLabel, HierarchicalLabel, LocalLabel,
-            )
-            for item_any in resp.items:
-                for label_cls in [GlobalLabel, HierarchicalLabel, LocalLabel]:
-                    label = label_cls()
-                    if item_any.Unpack(label):
-                        text = label.text.text.strip()
-                        lower = text.lower()
-                        if lower in target_lower:
-                            x = label.position.x_nm
-                            y = label.position.y_nm
-                            positions[target_lower[lower]] = (x, y)
-                        break
-        except Exception as e:
-            _log.warning("Label lookup failed: %s", e)
-
-        # ---- Pass 2: wire/junction bbox for nets without labels ----
-        missing = [n for n in net_names if n not in positions]
-        if not missing:
-            return positions
-
-        try:
-            sch = self._kipy_kicad.get_schematic()
-            netlist = sch.get_netlist()
-        except Exception as e:
-            _log.warning("get_netlist failed: %s", e)
-            return positions
-
-        net_kiids: dict[str, list[str]] = {}
-        missing_lower = {n.lower() for n in missing}
-        for net in netlist:
-            if net.name.lower() in missing_lower:
-                kiids = []
-                for sheet in net.sheets:
-                    for kiid in sheet.items:
-                        kiids.append(str(kiid.value))
-                        if len(kiids) >= 6:
-                            break
-                    if len(kiids) >= 6:
-                        break
-                if kiids:
-                    net_kiids[net.name.lower()] = kiids
-
-        if net_kiids:
-            from kipy.proto.common.commands.editor_commands_pb2 import (
-                GetItemsById as GIBI, GetItemsResponse as GIR,
-            )
-
-            hdr2 = ItemHeader()
-            hdr2.document.CopyFrom(self._cached_document)
-            req2 = GIBI()
-            req2.header.CopyFrom(hdr2)
-            all_kiids: list[str] = []
-            rev_map: dict[str, str] = {}
-            for net_lower, kiids in net_kiids.items():
-                for k in kiids:
-                    kiid = req2.items.add()
-                    kiid.value = k
-                    all_kiids.append(k)
-                    rev_map[k] = net_lower
-
-            try:
-                resp2 = client.send(req2, GIR)
-            except Exception as e:
-                _log.warning("GetItemsById failed: %s", e)
-                return positions
-
-            from kipy.proto.schematic.schematic_types_pb2 import (
-                SchematicLine, Junction, BusEntry,
-            )
-            all_pts: dict[str, list[tuple[int, int]]] = {}
-            for i, item_any in enumerate(resp2.items):
-                if i >= len(all_kiids):
-                    break
-                net_lower = rev_map.get(all_kiids[i])
-                if net_lower is None:
-                    continue
-                for msg_type in [Junction, BusEntry, SchematicLine]:
-                    item = msg_type()
-                    if item_any.Unpack(item):
-                        if hasattr(item, 'position'):
-                            x, y = item.position.x_nm, item.position.y_nm
-                        elif hasattr(item, 'start'):
-                            x, y = item.start.x_nm, item.start.y_nm
-                        else:
-                            break
-                        all_pts.setdefault(net_lower, []).append((x, y))
-                        break
-
-            for net_lower, pts in all_pts.items():
-                if pts and net_lower not in positions:
-                    xs = [p[0] for p in pts]
-                    ys = [p[1] for p in pts]
-                    positions[net_lower] = (
-                        (min(xs) + max(xs)) // 2,
-                        (min(ys) + max(ys)) // 2,
-                    )
-
-        _log.info("Got positions for %d/%d nets", len(positions), len(net_names))
-        # Store in cache (lowercase keys) and merge with previously cached results
-        if self._net_positions_cache is not None:
-            for pos_name, pos_val in positions.items():
-                self._net_positions_cache[pos_name.lower()] = pos_val
-            positions.update(cached)
+        for item_any in response.items:
+            text = st.SchematicText()
+            if item_any.Unpack(text) and text.id.value:
+                positions[text.id.value] = (
+                    text.text.position.x_nm, text.text.position.y_nm)
         return positions
 
-    def annotate_cursor_values(self, voltages: dict[str, float]) -> bool:
-        """Stamp cursor trace values near net labels, updating in-place.
+    def _track_created(self, response, order, plan, ids, cursor: bool) -> None:
+        """Record KIIDs for texts created by a CreateItems response."""
+        _bt, ec, _kt, st = self._proto_modules()
+        for index, result in enumerate(response.created_items):
+            if index >= len(order):
+                break
+            lower = order[index]
+            if result.status.code != ec.ISC_OK:
+                _log.warning(
+                    "KiCad rejected annotation for %s: code=%d %s",
+                    lower, result.status.code, result.status.error_message)
+                continue
+            created = st.SchematicText()
+            if not result.item.Unpack(created) or not created.id.value:
+                _log.warning("Created annotation for %s has no KIID", lower)
+                continue
+            x, y, _value = plan[lower]
+            ids[lower] = (created.id.value, x, y) if cursor else created.id.value
 
-        Matches the xschem pattern: existing cursor texts are updated via
-        UpdateItems (preserving user repositioning).  New nets get texts
-        created via CreateItems at the net label position.  Nets no longer
-        in the values dict have their cursor texts deleted.
+    def _annotate_failed(self, context: str, exc: BaseException) -> bool:
+        """Record a failure, closing the IPC only for transport errors."""
+        from pqwave.bridge.kicad.ipc import is_connection_error
 
-        Uses a separate ``_cursor_ids`` dict from DC annotations so the
-        two modes don't interfere.
+        self._last_ipc_error = self._ipc.last_error or str(exc)
+        if is_connection_error(exc):
+            try:
+                self._ipc.close()
+            except Exception as close_exc:  # pragma: no cover - defensive
+                _log.debug("IPC close error: %s", close_exc)
+        _log.warning("KiCad %s failed: %s", context, exc)
+        return False
+
+    # ---- update-in-place lifecycle ----
+
+    def _annotate(self, voltages: dict[str, float], ids: dict) -> bool:
+        """Create, update in place or delete annotation texts for *voltages*.
+
+        *ids* is ``_dc_ids`` (net → KIID) or ``_cursor_ids``
+        (net → (KIID | None, x, y)). It is mutated only after each command
+        succeeds, so a failed send leaves the tracked IDs intact for retry.
         """
-        client = self._get_ipc_client()
-        if client is None:
-            _log.debug("annotate_cursor_values: no IPC client")
+        if not self._has_ipc():
+            self._last_ipc_error = (
+                self._ipc.last_error
+                or "KiCad IPC is not connected to a schematic"
+            )
+            _log.info("KiCad IPC API not available — skipping back-annotation")
             return False
 
-        _log.debug("annotate_cursor_values: %d nets, existing cursor_ids=%s",
-                   len(voltages), list(self._cursor_ids.keys()))
+        bt, ec, _kt, st = self._proto_modules()
+        cursor = ids is self._cursor_ids
+        wanted = {name.lower(): name for name in voltages}
+
+        # Nets no longer reported: delete their texts, then drop the entries.
+        delete_kiids: list[str] = []
+        drop_keys: list[str] = []
+        for lower, entry in list(ids.items()):
+            if lower in wanted:
+                continue
+            kiid = entry[0] if cursor else entry
+            if kiid:
+                delete_kiids.append(kiid)
+            drop_keys.append(lower)
+
+        # Nets already tracked: re-read each text's current position so a
+        # text the user moved stays where the user put it.
+        tracked: dict[str, tuple[str, str]] = {}  # lower → (KIID, new text)
+        remembered: dict[str, tuple[int, int]] = {}  # cursor recreate anchors
+        for lower, name in wanted.items():
+            entry = ids.get(lower)
+            if entry is None:
+                continue
+            if cursor:
+                kiid, x, y = entry
+                remembered[lower] = (x, y)
+            else:
+                kiid = entry
+            if kiid:
+                tracked[lower] = (kiid, f"{voltages[name]:.4g}V")
 
         try:
-            from kipy.proto.common.commands.editor_commands_pb2 import (
-                CreateItems, CreateItemsResponse,
-                UpdateItems, UpdateItemsResponse,
-                DeleteItems, DeleteItemsResponse,
+            current = (
+                self._read_text_positions([kiid for kiid, _ in tracked.values()])
+                if tracked else {}
             )
-            from kipy.proto.common.types import (  # noqa: F401
-                ItemHeader, KIID,
-            )
-            from kipy.proto.schematic.schematic_types_pb2 import SchematicText
+        except Exception as exc:
+            return self._annotate_failed("reading annotation positions", exc)
 
-            hdr = ItemHeader()
-            hdr.document.CopyFrom(self._cached_document)
-            net_positions = self._get_net_positions(list(voltages.keys()))
-            net_lower_map = {n.lower(): n for n in voltages}
+        to_update: dict[str, tuple[str, int, int, str]] = {}
+        for lower, (kiid, value) in tracked.items():
+            position = current.get(kiid)
+            if position is not None:
+                to_update[lower] = (kiid, position[0], position[1], value)
+            # Missing from the response: the user deleted the item. The KIID
+            # is dropped when the replacement is created below.
 
-            to_update: dict[str, str] = {}  # lowercase net → new text
-            to_create: dict[str, tuple[int, int, str]] = {}  # lower → (x, y, text)
-            to_delete: list[str] = []  # KIIDs to delete
+        # Movable texts without a read-back position need a placement source.
+        resolve = [
+            wanted[lower] for lower in wanted
+            if lower not in to_update and lower not in remembered
+        ]
+        try:
+            resolved = self._net_positions(resolve) if resolve else {}
+        except Exception as exc:
+            return self._annotate_failed("resolving net positions", exc)
 
-            # Separate nets into update / create / delete
-            for net_name, voltage in voltages.items():
-                text_value = f"{voltage:.4g}V"
-                lower = net_name.lower()
-                entry = self._cursor_ids.get(lower)
-                if entry is not None and entry[0] is not None:
-                    # Has valid KIID → update in-place
-                    to_update[lower] = text_value
-                elif entry is not None:
-                    # Was cleared (KIID is None) → re-create at remembered position
-                    _kiid, px, py = entry
-                    to_create[lower] = (px, py, text_value)
-                else:
-                    pos = net_positions.get(lower)
-                    if pos:
-                        to_create[lower] = (pos[0], pos[1] - 2_540_000, text_value)
-                    else:
-                        to_create[lower] = (10_000_000, 10_000_000, text_value)
+        to_create: dict[str, tuple[int, int, str]] = {}
+        for index, (lower, name) in enumerate(wanted.items()):
+            if lower in to_update:
+                continue
+            if lower in remembered:
+                x, y = remembered[lower]
+            elif lower in resolved:
+                x = resolved[lower][0]
+                y = resolved[lower][1] - self._TEXT_OFFSET_NM
+            else:
+                x = self._FALLBACK_X_NM
+                y = self._FALLBACK_Y_NM - index * self._TEXT_OFFSET_NM
+            to_create[lower] = (x, y, f"{voltages[name]:.4g}V")
 
-            _log.debug("annotate_cursor_values: to_update=%s to_create=%s",
-                       list(to_update.keys()), list(to_create.keys()))
-            for lower, (kiid, _x, _y) in list(self._cursor_ids.items()):
-                if lower not in net_lower_map:
-                    if kiid is not None:
-                        to_delete.append(kiid)
-                    del self._cursor_ids[lower]
-            _log.debug("annotate_cursor_values: to_delete=%s", to_delete)
+        try:
+            if delete_kiids:
+                request = ec.DeleteItems()
+                request.header.CopyFrom(self._item_header(bt))
+                for kiid in delete_kiids:
+                    request.item_ids.add().value = kiid
+                self._ipc.send(request, ec.DeleteItemsResponse)
+            for lower in drop_keys:
+                ids.pop(lower, None)
 
-            # 1. Delete texts for nets no longer visible
-            if to_delete:
-                del_req = DeleteItems()
-                del_req.header.CopyFrom(hdr)
-                for kiid_str in to_delete:
-                    kiid = del_req.item_ids.add()
-                    kiid.value = kiid_str
-                try:
-                    client.send(del_req, DeleteItemsResponse)
-                except Exception:
-                    self._invalidate_ipc()
-                    _log.warning("Cursor delete failed", exc_info=True)
-
-            # 2. Read current positions from KiCad (preserves user drag-and-place)
-            current_positions: dict[str, tuple[int, int]] = {}
             if to_update:
-                client = self._get_ipc_client() or client
-                try:
-                    from kipy.proto.common.commands.editor_commands_pb2 import (
-                        GetItemsById as GIBI, GetItemsResponse as GIR,
-                    )
-                    pos_req = GIBI()
-                    pos_req.header.CopyFrom(hdr)
-                    pos_order: list[str] = []
-                    for lower in to_update:
-                        kiid_str = self._cursor_ids[lower][0]
-                        k = pos_req.items.add()
-                        k.value = kiid_str
-                        pos_order.append(lower)
-                    pos_resp = client.send(pos_req, GIR)
-                    for i, item_any in enumerate(pos_resp.items):
-                        if i >= len(pos_order):
-                            break
-                        st = SchematicText()
-                        if item_any.Unpack(st):
-                            current_positions[pos_order[i]] = (
-                                st.text.position.x_nm, st.text.position.y_nm)
-                except Exception:
-                    _log.debug("Failed to read current positions, using stored", exc_info=True)
+                request = ec.UpdateItems()
+                request.header.CopyFrom(self._item_header(bt))
+                for kiid, x, y, value in to_update.values():
+                    request.items.add().Pack(self._make_text(st, kiid, x, y, value))
+                self._ipc.send(request, ec.UpdateItemsResponse)
+                for lower, (kiid, x, y, _value) in to_update.items():
+                    ids[lower] = (kiid, x, y) if cursor else kiid
 
-            # 3. Update existing texts in-place (preserve user position)
-            if to_update:
-                client = self._get_ipc_client() or client
-                upd_req = UpdateItems()
-                upd_req.header.CopyFrom(hdr)
-                for lower, text_value in to_update.items():
-                    kiid_str = self._cursor_ids[lower][0]
-                    px, py = current_positions.get(
-                        lower, (self._cursor_ids[lower][1], self._cursor_ids[lower][2]))
-                    # Update stored position in case user moved it
-                    self._cursor_ids[lower] = (kiid_str, px, py)
-
-                    sch_text = SchematicText()
-                    kiid = KIID()
-                    kiid.value = kiid_str
-                    sch_text.id.CopyFrom(kiid)
-                    sch_text.locked = 1
-                    sch_text.exclude_from_sim = True
-                    sch_text.text.text = text_value
-                    sch_text.text.position.x_nm = px
-                    sch_text.text.position.y_nm = py
-                    any_item = upd_req.items.add()
-                    any_item.Pack(sch_text)
-                try:
-                    client.send(upd_req, UpdateItemsResponse)
-                except Exception:
-                    self._invalidate_ipc()
-                    _log.warning("Cursor update failed", exc_info=True)
-
-            # 4. Create new texts for previously unseen nets
             if to_create:
-                client = self._get_ipc_client() or client
-                cre_req = CreateItems()
-                cre_req.header.CopyFrom(hdr)
-                for lower, (x, y, text_value) in to_create.items():
-                    _log.debug("annotate_cursor_values: CREATE %s at (%d, %d) nm = (%.2f, %.2f) mm text=%r",
-                               lower, x, y, x/1e6, y/1e6, text_value)
-                    sch_text = SchematicText()
-                    sch_text.locked = 1  # LS_UNLOCKED
-                    sch_text.exclude_from_sim = True
-                    sch_text.text.text = text_value
-                    sch_text.text.position.x_nm = x
-                    sch_text.text.position.y_nm = y
-                    sch_text.text.attributes.size.x_nm = 1_270_000
-                    sch_text.text.attributes.size.y_nm = 1_270_000
-                    sch_text.text.attributes.stroke_width.value_nm = 127_000
-                    sch_text.text.attributes.horizontal_alignment = 1
-                    sch_text.text.attributes.vertical_alignment = 2
-                    any_item = cre_req.items.add()
-                    any_item.Pack(sch_text)
-                try:
-                    resp = client.send(cre_req, CreateItemsResponse)
-                    create_names = list(to_create.keys())
-                    for i, item_result in enumerate(resp.created_items):
-                        if i >= len(create_names):
-                            break
-                        lower = create_names[i]
-                        if item_result.status.code == 1:
-                            unpacked = SchematicText()
-                            if item_result.item.Unpack(unpacked) and unpacked.id.value:
-                                # Store (KIID, x, y) — position for future updates
-                                cx, cy, _ = to_create[lower]
-                                self._cursor_ids[lower] = (unpacked.id.value, cx, cy)
-                except Exception as e:
-                    self._invalidate_ipc()
-                    _log.warning("Cursor create failed: %s", e)
-
-            return True
-
-        except Exception as e:
-            self._last_ipc_error = f"annotate_cursor_values: {e}"
-            _log.debug("Cursor annotation failed: %s", e)
-            return False
+                order = list(to_create)
+                request = ec.CreateItems()
+                request.header.CopyFrom(self._item_header(bt))
+                for x, y, value in to_create.values():
+                    request.items.add().Pack(self._make_text(st, None, x, y, value))
+                response = self._ipc.send(request, ec.CreateItemsResponse)
+                self._track_created(response, order, to_create, ids, cursor)
+        except Exception as exc:
+            return self._annotate_failed("back-annotation", exc)
+        return True
 
     def annotate_dc(self, voltages: dict[str, float]) -> bool:
         """Stamp DC operating-point values onto the schematic as text items.
 
-        Uses the KiCad IPC API to create SchematicText items with net
-        name and voltage value.  Tracked KIIDs are stored for later
-        update or clear operations.
+        Texts already tracked are updated in place at their current position;
+        texts the user deleted are recreated; texts for nets that are gone
+        are deleted.
 
-        Requires KiCad 10+ with IPC API enabled and kicad-python installed.
-
-        Returns True on success, False if IPC is unavailable or fails.
+        Requires KiCad 10+ with IPC API enabled. Returns False when IPC is
+        unavailable or a command fails.
         """
-        client = self._get_ipc_client()
-        if client is None:
-            _log.info("KiCad IPC API not available — skipping back-annotation")
-            return False
+        return self._annotate(voltages, self._dc_ids)
 
-        try:
-            from kipy.proto.common.commands.editor_commands_pb2 import (
-                CreateItems, CreateItemsResponse, DeleteItems, DeleteItemsResponse,
-            )
-            from kipy.proto.common.types import (  # noqa: F401
-                ItemHeader, DocumentSpecifier, DocumentType,
-                Text, Vector2, Distance, TextAttributes, KIID,
-            )
-            from kipy.proto.schematic.schematic_types_pb2 import SchematicText
+    def annotate_cursor_values(self, voltages: dict[str, float]) -> bool:
+        """Stamp cursor trace values near net labels, updating in-place.
 
-            # 1. Delete old annotations (use DeleteItems for tracked KIIDs)
-            if self._dc_ids:
-                del_req = DeleteItems()
-                hdr = ItemHeader()
-                hdr.document.CopyFrom(self._cached_document)
-                del_req.header.CopyFrom(hdr)
-                for kiid_str in self._dc_ids.values():
-                    kiid = del_req.item_ids.add()
-                    kiid.value = kiid_str
-                try:
-                    client.send(del_req, DeleteItemsResponse)
-                except Exception:
-                    _log.warning("Failed to delete old annotations", exc_info=True)
-                self._dc_ids.clear()
+        Uses a separate ``_cursor_ids`` map from DC annotations so the two
+        modes do not interfere. Positions survive ``clear_cursor_annotations``
+        so texts re-appear where they were.
+        """
+        return self._annotate(voltages, self._cursor_ids)
 
-            # 2. Get net positions for placement
-            net_positions = self._get_net_positions(list(voltages.keys()))
-
-            # 3. Create new annotation text items
-            req = CreateItems()
-            hdr = ItemHeader()
-            hdr.document.CopyFrom(self._cached_document)
-            req.header.CopyFrom(hdr)
-
-            for idx, (net_name, voltage) in enumerate(voltages.items()):
-                text_value = f"{voltage:.4g}V"
-
-                sch_text = SchematicText()
-                sch_text.locked = 1  # LS_UNLOCKED
-                sch_text.exclude_from_sim = True
-
-                txt = sch_text.text
-                # Position near the net if possible, otherwise stack at a default
-                pos = net_positions.get(net_name.lower())
-                if pos:
-                    txt.position.x_nm = pos[0]
-                    txt.position.y_nm = pos[1] - 2_540_000  # offset below net (Y-up)
-                else:
-                    txt.position.x_nm = 10_000_000
-                    txt.position.y_nm = -(10_000_000 + idx * 2_540_000)
-                txt.text = text_value
-
-                # Text size: 1.27mm (50 mils)
-                txt.attributes.size.x_nm = 1_270_000
-                txt.attributes.size.y_nm = 1_270_000
-                txt.attributes.stroke_width.value_nm = 127_000  # 5 mils
-                txt.attributes.horizontal_alignment = 1  # HA_LEFT
-                txt.attributes.vertical_alignment = 2  # VA_CENTER
-
-                any_item = req.items.add()
-                any_item.Pack(sch_text)
-
-            if not req.items:
-                return True  # nothing to create
-
-            resp = client.send(req, CreateItemsResponse)
-
-            # 3. Track created KIIDs (unpack Any into SchematicText)
-            for i, item_result in enumerate(resp.created_items):
-                net_names = list(voltages.keys())
-                if i >= len(net_names):
-                    break
-                net_name = net_names[i]
-                if item_result.status.code == 1:  # ISC_OK
-                    unpacked = SchematicText()
-                    if item_result.item.Unpack(unpacked) and unpacked.id.value:
-                        kiid_str = unpacked.id.value
-                        self._dc_ids[net_name] = kiid_str
-                        _log.debug("Tracked KIID %s for net %s", kiid_str, net_name)
-                    else:
-                        _log.warning("Created item %d: unpack/id failed", i)
-                else:
-                    _log.warning(
-                        "CreateItems status for %s: code=%d msg=%s",
-                        net_name, item_result.status.code,
-                        item_result.status.error_message)
-
-            _log.info(
-                "Annotated %d DC values on schematic, tracked %d KIIDs",
-                len(req.items), len(self._dc_ids))
-            return True
-
-        except Exception as e:
-            self._invalidate_ipc()
-            self._last_ipc_error = f"annotate_dc: {e}"
-            _log.warning("Back-annotation failed: %s", e)
-            return False
+    # ---- clearing ----
 
     def clear_cursor_annotations(self, forget_positions: bool = False) -> bool:
-        """Remove cursor texts from schematic.
+        """Remove cursor texts from the schematic.
 
-        By default, remembers positions so texts can be re-created at
-        the same spot when the cursor is turned back on.  Pass
-        ``forget_positions=True`` to fully clear (disconnect/exit).
+        By default positions are remembered so texts can be re-created at the
+        same spot; ``forget_positions=True`` drops them (disconnect/exit).
         """
-        client = self._get_ipc_client()
-        if client is None:
-            # IPC down — still clear local state on full forget
+        if not self._has_ipc():
+            # IPC down — still clear local state on full forget.
             if forget_positions:
                 self._cursor_ids.clear()
             return False
         if not self._cursor_ids:
-            return True  # nothing to clear
-
-        try:
-            from kipy.proto.common.commands.editor_commands_pb2 import (
-                DeleteItems, DeleteItemsResponse,
-            )
-            from kipy.proto.common.types import ItemHeader  # noqa: F401
-
-            req = DeleteItems()
-            hdr = ItemHeader()
-            hdr.document.CopyFrom(self._cached_document)
-            req.header.CopyFrom(hdr)
-            for kiid_str, _x, _y in self._cursor_ids.values():
-                if kiid_str is not None:
-                    kiid = req.item_ids.add()
-                    kiid.value = kiid_str
-            if req.item_ids:
-                client.send(req, DeleteItemsResponse)
-
-            if forget_positions:
-                self._cursor_ids.clear()
-            else:
-                # Keep positions, clear KIIDs only
-                self._cursor_ids = {
-                    k: (None, x, y) for k, (_kiid, x, y) in self._cursor_ids.items()
-                }
             return True
-        except Exception as e:
-            self._invalidate_ipc()
-            self._last_ipc_error = f"clear_cursor_annotations: {e}"
-            _log.warning("Clear cursor annotations failed: %s", e)
-            return False
+
+        bt, ec, _kt, _st = self._proto_modules()
+        kiids = [entry[0] for entry in self._cursor_ids.values() if entry[0]]
+        try:
+            if kiids:
+                request = ec.DeleteItems()
+                request.header.CopyFrom(self._item_header(bt))
+                for kiid in kiids:
+                    request.item_ids.add().value = kiid
+                self._ipc.send(request, ec.DeleteItemsResponse)
+        except Exception as exc:
+            return self._annotate_failed("clearing cursor annotations", exc)
+
+        if forget_positions:
+            self._cursor_ids.clear()
+        else:
+            # Keep positions, clear KIIDs only.
+            self._cursor_ids = {
+                lower: (None, x, y)
+                for lower, (_kiid, x, y) in self._cursor_ids.items()
+            }
+        return True
 
     def clear_dc_annotations(self) -> bool:
         """Remove DC annotation text from the schematic (``_dc_ids`` only).
 
-        Cursor back-annotation texts are NOT affected — they follow
-        their own lifecycle (cleared on cursor-off / disconnect / exit).
+        Cursor back-annotation texts follow their own lifecycle (cleared on
+        cursor-off / disconnect / exit).
         """
-        client = self._get_ipc_client()
-        if client is None:
+        if not self._has_ipc():
             _log.info("KiCad IPC API not available — skipping clear")
             return False
-
         if not self._dc_ids:
-            return True  # nothing to clear
-
-        try:
-            from kipy.proto.common.commands.editor_commands_pb2 import (
-                DeleteItems, DeleteItemsResponse,
-            )
-            from kipy.proto.common.types import (  # noqa: F401
-                ItemHeader, DocumentSpecifier, DocumentType, KIID,
-            )
-
-            req = DeleteItems()
-            hdr = ItemHeader()
-            hdr.document.CopyFrom(self._cached_document)
-            req.header.CopyFrom(hdr)
-
-            for kiid_str in self._dc_ids.values():
-                kiid = req.item_ids.add()
-                kiid.value = kiid_str
-
-            client.send(req, DeleteItemsResponse)
-            self._dc_ids.clear()
-            _log.info("Cleared %d annotations from schematic",
-                      len(req.item_ids))
             return True
 
-        except Exception as e:
-            self._invalidate_ipc()
-            self._last_ipc_error = f"clear_dc_annotations: {e}"
-            _log.warning("Clear DC annotations failed: %s", e)
-            # Preserve IDs for retry on next annotate
-            return False
+        bt, ec, _kt, _st = self._proto_modules()
+        try:
+            request = ec.DeleteItems()
+            request.header.CopyFrom(self._item_header(bt))
+            for kiid in self._dc_ids.values():
+                request.item_ids.add().value = kiid
+            self._ipc.send(request, ec.DeleteItemsResponse)
+        except Exception as exc:
+            # Preserve IDs for retry on the next annotate.
+            return self._annotate_failed("clearing DC annotations", exc)
+
+        _log.info("Cleared %d annotations from schematic", len(self._dc_ids))
+        self._dc_ids.clear()
+        return True
+
+    # ---- net position resolution ----
+
+    def _net_positions(self, net_names: list[str]) -> dict[str, tuple[int, int]]:
+        """Return ``lower net name → (x_nm, y_nm)`` for annotation placement.
+
+        Label positions win (the visual anchor, matching xschem's lab_pin
+        approach); unlabelled nets fall back to the bounding-box centre of
+        their wire/junction items. Results are cached for the session and
+        cleared on disconnect.
+        """
+        if not self._has_ipc():
+            return {}
+        from pqwave.bridge.kicad.ipc import is_connection_error
+
+        bt, ec, kt, st = self._proto_modules()
+        names = list(dict.fromkeys(net_names))
+        cache = self._net_positions_cache
+        if cache is None:
+            cache = self._net_positions_cache = {}
+
+        positions: dict[str, tuple[int, int]] = {}
+        to_query: list[str] = []
+        for name in names:
+            lower = name.lower()
+            if lower in cache:
+                positions[lower] = cache[lower]
+            else:
+                to_query.append(name)
+        if not to_query:
+            return positions
+
+        header = self._item_header(bt)
+        targets = {name.lower() for name in to_query}
+
+        # Pass 1: label anchors.
+        try:
+            request = ec.GetItems()
+            request.header.CopyFrom(header)
+            for label_type in (
+                kt.KOT_SCH_GLOBAL_LABEL,
+                kt.KOT_SCH_HIER_LABEL,
+                kt.KOT_SCH_LABEL,
+            ):
+                request.types.append(label_type)
+            response = self._ipc.send(request, ec.GetItemsResponse)
+            for item_any in response.items:
+                for label_cls in (
+                    st.GlobalLabel, st.HierarchicalLabel, st.LocalLabel,
+                ):
+                    label = label_cls()
+                    if not item_any.Unpack(label):
+                        continue
+                    lower = label.text.text.strip().lower()
+                    if lower in targets and lower not in positions:
+                        positions[lower] = (
+                            label.position.x_nm, label.position.y_nm)
+                    break
+        except Exception as exc:
+            if is_connection_error(exc):
+                raise
+            _log.warning("KiCad label lookup failed: %s", exc)
+
+        # Pass 2: wire/junction bounding-box centre for unlabelled nets.
+        missing = {
+            name.lower() for name in to_query
+            if name.lower() not in positions
+        }
+        schematic = self._ipc.schematic
+        if missing and schematic is not None:
+            try:
+                net_kiids = self._net_item_ids(schematic, missing)
+                if net_kiids:
+                    positions.update(self._bbox_centres(net_kiids))
+            except Exception as exc:
+                if is_connection_error(exc):
+                    raise
+                _log.warning("KiCad wire lookup failed: %s", exc)
+
+        for lower, position in positions.items():
+            cache[lower] = position
+        _log.info("Got positions for %d/%d nets", len(positions), len(names))
+        return positions
+
+    @staticmethod
+    def _net_item_ids(schematic, wanted: set[str]) -> dict[str, list[str]]:
+        """Map net lower-case name → up to six of its member item KIIDs."""
+        net_kiids: dict[str, list[str]] = {}
+        for net in schematic.get_netlist():
+            lower = net.name.lower()
+            if lower not in wanted or lower in net_kiids:
+                continue
+            kiids: list[str] = []
+            for sheet in net.sheets:
+                for kiid in sheet.items:
+                    kiids.append(kiid.value)
+                    if len(kiids) >= 6:
+                        break
+                if len(kiids) >= 6:
+                    break
+            if kiids:
+                net_kiids[lower] = kiids
+        return net_kiids
+
+    def _bbox_centres(
+        self, net_kiids: dict[str, list[str]]
+    ) -> dict[str, tuple[int, int]]:
+        """Centre of each net's junction/wire/bus-entry item positions."""
+        bt, ec, _kt, st = self._proto_modules()
+        request = ec.GetItemsById()
+        request.header.CopyFrom(self._item_header(bt))
+        owner: dict[str, str] = {}
+        for lower, kiids in net_kiids.items():
+            for kiid in kiids:
+                request.items.add().value = kiid
+                owner[kiid] = lower
+        response = self._ipc.send(request, ec.GetItemsResponse)
+
+        points: dict[str, list[tuple[int, int]]] = {}
+        for item_any in response.items:
+            for item_cls, position_of in (
+                (st.Junction, lambda item: item.position),
+                (st.BusEntry, lambda item: item.position),
+                (st.SchematicLine, lambda item: item.start),
+            ):
+                item = item_cls()
+                if not item_any.Unpack(item):
+                    continue
+                net_lower = owner.get(item.id.value)
+                if net_lower is not None:
+                    point = position_of(item)
+                    points.setdefault(net_lower, []).append(
+                        (point.x_nm, point.y_nm))
+                break
+
+        centres: dict[str, tuple[int, int]] = {}
+        for lower, pts in points.items():
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            centres[lower] = ((min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2)
+        return centres

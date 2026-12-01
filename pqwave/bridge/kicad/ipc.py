@@ -13,9 +13,14 @@ import tempfile
 from typing import Any
 
 import kipy
+from kipy.errors import ConnectionError as KipyConnectionError
 from kipy.kicad import KiCadVersion
+from kipy.proto.common import types as kicad_types  # noqa: F401
+from kipy.proto.common.commands import editor_commands_pb2  # noqa: F401
+from kipy.proto.common.types import base_types_pb2  # noqa: F401
 from kipy.proto.common.types.base_types_pb2 import DocumentSpecifier, DocumentType
 from kipy.proto.internal import cross_probe_commands_pb2 as cross_probe_pb2  # noqa: F401
+from kipy.proto.schematic import schematic_types_pb2  # noqa: F401
 from kipy.schematic import Schematic
 
 #: KiCad versions older than this lack the schematic cross-probe handlers.
@@ -23,6 +28,15 @@ MIN_KICAD_VERSION = KiCadVersion(10, 99, 0, "")
 
 SCHEMATIC_SUFFIX = ".kicad_sch"
 IPC_PREFIX = "ipc://"
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """True when *exc* means the IPC transport itself failed.
+
+    Only transport failures (socket gone, timeout, OS-level error) justify a
+    reconnect. Protocol-level rejections (``kipy.errors.ApiError``) do not.
+    """
+    return isinstance(exc, (KipyConnectionError, ConnectionError, TimeoutError, OSError))
 
 
 class KiCadIpc:
