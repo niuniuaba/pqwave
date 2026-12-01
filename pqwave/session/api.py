@@ -59,6 +59,12 @@ def _bridge_status(sent: bool, ok_detail: str) -> dict:
     }
 
 
+_KICAD_KIPY_MISSING = (
+    "kicad-python (kipy) is not installed; install kicad-python matching "
+    "KiCad 10.99 (see docs/kicad/guide.md)"
+)
+
+
 def _kicad_bridge_status(bridge, sent: bool, ok_detail: str) -> dict:
     """Map a KiCad cross-probe result onto the session-API status dict.
 
@@ -885,6 +891,18 @@ class SessionAPI:
             self._kicad_bridge = KiCadBridge()
         return self._kicad_bridge
 
+    def _kicad_bridge_or_error(self) -> tuple[Any, dict | None]:
+        """Return the cached bridge, or the user-facing kipy-absent error.
+
+        ``ipc.py`` imports kipy at module scope, so constructing the bridge
+        raises ``ImportError`` when kicad-python is missing. Commands must
+        report the install instructions instead of leaking the traceback.
+        """
+        try:
+            return self._get_kicad_bridge(), None
+        except ImportError:
+            return None, {"status": "error", "message": _KICAD_KIPY_MISSING}
+
     def kicad_connect(self, path: str | None = None) -> dict:
         """Connect to a KiCad schematic for simulation and cross-probe.
 
@@ -903,7 +921,9 @@ class SessionAPI:
                 )
         if self._on_mutation:
             self._on_mutation("kicad_connect", path=path)
-        bridge = self._get_kicad_bridge()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         if not bridge.connect(path or ""):
             reason = (
                 getattr(bridge, "_last_ipc_error", None)
@@ -935,7 +955,9 @@ class SessionAPI:
             raise FileNotFoundError(f"Schematic not found: {path!r}")
         if self._on_mutation:
             self._on_mutation("kicad_simulate", path=path)
-        bridge = self._get_kicad_bridge()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         result = bridge.simulate(path)
         if result.get("raw_file"):
             self.load(result["raw_file"])
@@ -955,7 +977,10 @@ class SessionAPI:
         """Cross-probe: highlight a net in Eeschema."""
         if self._on_mutation:
             self._on_mutation("kicad_probe_net", name=name)
-        bridge = self._get_kicad_bridge()
+            return {"status": "ok"}
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         sent = bridge.probe_net(name)
         return _kicad_bridge_status(bridge, sent, f"net {name!r} highlighted")
 
@@ -963,7 +988,10 @@ class SessionAPI:
         """Cross-probe: select a component or one of its pins in Eeschema."""
         if self._on_mutation:
             self._on_mutation("kicad_probe_part", ref=ref, pin=pin)
-        bridge = self._get_kicad_bridge()
+            return {"status": "ok"}
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         sent = bridge.probe_part(ref, pin)
         return _kicad_bridge_status(bridge, sent, f"component {ref!r} highlighted")
 
@@ -971,13 +999,19 @@ class SessionAPI:
         """Clear Eeschema's selection and net highlight."""
         if self._on_mutation:
             self._on_mutation("kicad_clear")
-        bridge = self._get_kicad_bridge()
+            return {"status": "ok"}
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         sent = bridge.clear_probe()
         return _kicad_bridge_status(bridge, sent, "highlights cleared")
 
     def kicad_status(self) -> dict:
         """Return the bridge connection status (connected, has_ipc, ...)."""
-        return self._get_kicad_bridge().get_status()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
+        return bridge.get_status()
 
     def kicad_annotate_dc(self, voltages: dict[str, float] | None = None) -> dict:
         """Stamp DC operating-point voltages onto the schematic.
@@ -987,7 +1021,9 @@ class SessionAPI:
         """
         if self._on_mutation:
             self._on_mutation("kicad_annotate_dc", voltages=voltages)
-        bridge = self._get_kicad_bridge()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         path = getattr(self, "_kicad_connected_path", None)
         if path:
             bridge.connect(path)
@@ -1008,7 +1044,9 @@ class SessionAPI:
         """Remove all back-annotation text from the schematic."""
         if self._on_mutation:
             self._on_mutation("kicad_clear_annotations")
-        bridge = self._get_kicad_bridge()
+        bridge, error = self._kicad_bridge_or_error()
+        if error:
+            return error
         path = getattr(self, "_kicad_connected_path", None)
         if path:
             bridge.connect(path)

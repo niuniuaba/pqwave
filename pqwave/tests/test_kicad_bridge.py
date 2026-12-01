@@ -175,6 +175,25 @@ def test_connect_explicit_path_no_ipc_no_cli_returns_false(tmp_path, monkeypatch
     assert bridge.connected_path is None
 
 
+def test_failed_reconnect_clears_previous_connected_path(tmp_path, monkeypatch):
+    """A failed reconnect must not keep reporting the previous schematic."""
+    first = tmp_path / "first.kicad_sch"
+    first.write_text("(kicad_sch)")
+    resolve_cli(monkeypatch)
+    ipc = FakeIpc(connect_result=True, detected_path=str(first))
+    bridge = make_bridge(ipc)
+
+    assert bridge.connect(str(first)) is True
+    assert bridge.connected_path == os.path.abspath(str(first))
+
+    fail_cli(monkeypatch)
+    ipc.connect_result = False
+    ipc.connected = False
+    ipc.last_error = "no socket"
+    assert bridge.connect("") is False
+    assert bridge.connected_path is None
+
+
 # ---------------------------------------------------------------------------
 # probe delegation
 # ---------------------------------------------------------------------------

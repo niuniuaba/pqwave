@@ -31,7 +31,7 @@ th { background-color: rgba(128,128,128,0.15); }
 </ul>
 <h3>Part 2 — Setup and Worked Tutorials</h3>
 <ul>
-<li><a href="#ipc-api-setup-kicad-10">IPC API Setup (KiCad 10+)</a></li>
+<li><a href="#ipc-api-setup-kicad-10">IPC API Setup (KiCad 10.99+)</a></li>
 <li><a href="#example-overview">Example Overview</a></li>
 <li><a href="#example-1-full-wave-bridge-rectifier">Example 1: Full-Wave Bridge Rectifier</a></li>
 <li><a href="#example-2-nonlinear-c-v-characterization">Example 2: Nonlinear C-V Characterization</a></li>
@@ -204,7 +204,7 @@ KiCad 10.99 with the KiCad API enabled:
 </table>
 <hr />
 <h2>Part 2 — Setup and Worked Tutorials</h2>
-<h3>IPC API Setup (KiCad 10+)</h3>
+<h3>IPC API Setup (KiCad 10.99+)</h3>
 <p>pqwave uses the KiCad IPC API for cross-probe (net/part/pin selection) and back-annotation (stamping simulation values onto the schematic as text). This requires <strong>KiCad 10.99 or newer</strong> with the KiCad API server enabled.</p>
 <h4>Prerequisites</h4>
 <ol>
@@ -278,7 +278,7 @@ uv pip install -e .</code></pre>
 <hr />
 <h3>Example 1: Full-Wave Bridge Rectifier</h3>
 <p>A simple circuit with a common but silently-breaking KiCad export bug. The pipeline catches and fixes diode pin ordering, turning a wrong negative output into the correct rectified waveform.</p>
-<p><strong>Start here:</strong> Open <code>docs/kicad/examples/bridge/bridge.kicad_sch</code> in KiCad Eeschema.</p>
+<p><strong>Start here:</strong> Open <code>docs/kicad/examples/bridge.kicad_sch</code> in KiCad Eeschema.</p>
 <p><strong>Circuit:</strong></p>
 <ul>
 <li>V1: 100 V, 100 Hz sinusoidal AC source</li>
@@ -290,12 +290,12 @@ uv pip install -e .</code></pre>
 <h4>Step 1: Set Up and Simulate</h4>
 <ol>
 <li>In pqwave: <strong>File &gt; KiCad Bridge &gt; Connect...</strong>.</li>
-<li>Select <strong><code>docs/kicad/examples/bridge/bridge.kicad_sch</code></strong>.</li>
+<li>Select <strong><code>docs/kicad/examples/bridge.kicad_sch</code></strong>.</li>
 <li>The control bar shows: <strong>KiCad: bridge.kicad_sch</strong> (green).</li>
 <li>Click <strong>Simulate Now</strong>.</li>
 </ol>
 <p><strong>Or via API:</strong></p>
-<pre><code class="language-python">api.kicad_connect("docs/kicad/examples/bridge/bridge.kicad_sch")
+<pre><code class="language-python">api.kicad_connect("docs/kicad/examples/bridge.kicad_sch")
 api.kicad_simulate()
 </code></pre>
 <p><strong>Expected output:</strong> The console shows four diode pin fixes:</p>

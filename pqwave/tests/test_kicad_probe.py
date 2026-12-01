@@ -192,6 +192,25 @@ def test_probe_part_unknown_pin_sends_nothing():
     assert "G" in (probe.last_error or "")
 
 
+def test_resolve_pin_number_never_raises_without_definition():
+    """Symbols without a usable ``definition.pins`` resolve to None."""
+    probe, _ = build()
+
+    class NoDefinition:
+        reference = "R1"
+
+    class DefinitionWithoutPins:
+        definition = object()
+
+    class NonePins:
+        class definition:  # noqa: N801 - attribute-less namespace
+            pins = None
+
+    assert probe.resolve_pin_number(NoDefinition(), "1") is None
+    assert probe.resolve_pin_number(DefinitionWithoutPins(), "1") is None
+    assert probe.resolve_pin_number(NonePins(), "1") is None
+
+
 # ---------------------------------------------------------------------------
 # Clear
 # ---------------------------------------------------------------------------

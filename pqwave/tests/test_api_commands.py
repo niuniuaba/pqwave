@@ -22,7 +22,7 @@ import numpy as np
 # Project root for test data file resolution
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-from pqwave.session.api import get_command_registry
+from pqwave.session.api import SessionAPI, get_command_registry
 from pqwave.models.state import ApplicationState
 from pqwave.ui.repl import ReplExecutor
 
@@ -1357,3 +1357,58 @@ class TestKiCadSessionCommands:
         body = res["result"]
         for key in ("connected", "has_ipc", "socket", "version"):
             assert key in body, f"kicad_status() is missing {key!r}: {body}"
+
+    def test_kicad_probe_commands_delegate_in_gui_mode(self, monkeypatch):
+        """With a mutation callback set (GUI), probe commands must not build
+        a bridge of their own: the GUI bridge is the connected one."""
+        session = SessionAPI()
+        events = []
+        session.set_mutation_callback(
+            lambda action, **kwargs: events.append((action, kwargs))
+        )
+
+        def _fail():
+            raise AssertionError(
+                "GUI mode must not construct a SessionAPI bridge"
+            )
+
+        monkeypatch.setattr(session, "_get_kicad_bridge", _fail)
+
+        assert session.kicad_probe_net("AC_N") == {"status": "ok"}
+        assert session.kicad_probe_part("D3", pin="K") == {"status": "ok"}
+        assert session.kicad_clear() == {"status": "ok"}
+        assert events == [
+            ("kicad_probe_net", {"name": "AC_N"}),
+            ("kicad_probe_part", {"ref": "D3", "pin": "K"}),
+            ("kicad_clear", {}),
+        ]
+
+    def test_kicad_commands_report_missing_kipy(self, monkeypatch, tmp_path):
+        """A missing kipy must yield the install message, not a traceback."""
+        e = _fresh_executor()
+
+        def _raise():
+            raise ImportError("No module named 'kipy'")
+
+        monkeypatch.setattr(e._session, "_get_kicad_bridge", _raise)
+        expected = {
+            "status": "error",
+            "message": (
+                "kicad-python (kipy) is not installed; install kicad-python "
+                "matching KiCad 10.99 (see docs/kicad/guide.md)"
+            ),
+        }
+        sch = tmp_path / "demo.kicad_sch"
+        sch.write_text("(kicad_sch)")
+        calls = [
+            "kicad_status()",
+            "kicad_probe_net('AC_N')",
+            "kicad_probe_part('D3')",
+            "kicad_clear()",
+            "kicad_annotate_dc({})",
+            "kicad_clear_annotations()",
+            f"kicad_connect(path={str(sch)!r})",
+        ]
+        for command in calls:
+            body = e.run_sync(command)["result"]
+            assert body == expected, (command, body)

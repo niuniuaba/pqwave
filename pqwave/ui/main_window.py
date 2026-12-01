@@ -868,6 +868,12 @@ class MainWindow(QMainWindow):
             self._on_kicad_disconnect()
         elif action == "kicad_simulate":
             self._on_kicad_simulate()
+        elif action == "kicad_probe_net":
+            self._on_kicad_probe_net(kwargs["name"])
+        elif action == "kicad_probe_part":
+            self._on_kicad_probe_part(kwargs["ref"], kwargs.get("pin"))
+        elif action == "kicad_clear":
+            self._on_kicad_clear_probe()
         elif action == "kicad_annotate_dc":
             self._on_kicad_annotate_dc(kwargs.get("voltages", {}))
         elif action == "kicad_clear_annotations":
@@ -2098,6 +2104,51 @@ class MainWindow(QMainWindow):
         else:
             self.chat_panel.append_output(f"[kicad] Probe failed for net {net}.\n")
 
+    def _kicad_failure_reason(self) -> str:
+        """Return the most actionable probe/IPC failure detail."""
+        if self._kicad_bridge is None:
+            return "not connected"
+        probe = getattr(self._kicad_bridge, "_probe", None)
+        return (
+            getattr(probe, "last_error", None)
+            or getattr(self._kicad_bridge, "_last_ipc_error", None)
+            or "IPC API not available"
+        )
+
+    def _on_kicad_probe_net(self, name: str):
+        """Cross-probe a named net (REPL/AI mutation or menu action)."""
+        if self._kicad_bridge is None:
+            self.chat_panel.append_output(
+                "[kicad] Not connected. Use File > KiCad Bridge > Connect first.\n"
+            )
+            return
+
+        if self._kicad_bridge.probe_net(name):
+            self.chat_panel.append_output(f"[kicad] Probing net {name}.\n")
+        else:
+            self.chat_panel.append_output(
+                f"[kicad] Probe failed for net {name}: "
+                f"{self._kicad_failure_reason()}.\n"
+            )
+
+    def _on_kicad_probe_part(self, ref: str, pin: str | None = None):
+        """Cross-probe a component or pin (REPL/AI mutation or menu action)."""
+        if self._kicad_bridge is None:
+            self.chat_panel.append_output(
+                "[kicad] Not connected. Use File > KiCad Bridge > Connect first.\n"
+            )
+            return
+
+        if self._kicad_bridge.probe_part(ref, pin):
+            label = f"{ref} pin {pin}" if pin else ref
+            self.chat_panel.append_output(f"[kicad] Probing component {label}.\n")
+        else:
+            label = f"{ref} pin {pin}" if pin else ref
+            self.chat_panel.append_output(
+                f"[kicad] Probe failed for component {label}: "
+                f"{self._kicad_failure_reason()}.\n"
+            )
+
     def _on_kicad_clear_probe(self):
         """File > KiCad Bridge > Cross-Probe > Clear Highlight."""
         if self._kicad_bridge is None:
@@ -2107,7 +2158,8 @@ class MainWindow(QMainWindow):
             self.chat_panel.append_output("[kicad] Highlight cleared.\n")
         else:
             self.chat_panel.append_output(
-                "[kicad] Clear highlight skipped — IPC API not available.\n"
+                "[kicad] Clear highlight skipped: "
+                f"{self._kicad_failure_reason()}.\n"
             )
 
     def _update_mc_control_display(self):

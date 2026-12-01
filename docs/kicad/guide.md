@@ -14,7 +14,7 @@ pqwave integrates with KiCad Eeschema through a connect-and-simulate workflow. T
 - [Session API Commands](#session-api-commands)
 
 ### Part 2 — Setup and Worked Tutorials
-- [IPC API Setup (KiCad 10+)](#ipc-api-setup-kicad-10)
+- [IPC API Setup (KiCad 10.99+)](#ipc-api-setup-kicad-10)
 - [Example Overview](#example-overview)
 - [Example 1: Full-Wave Bridge Rectifier](#example-1-full-wave-bridge-rectifier)
 - [Example 3: BJT Pin Fix Verification](#example-3-bjt-pin-fix-verification)
@@ -237,7 +237,7 @@ Every tutorial starts from a `.kicad_sch` file in `docs/kicad/examples/`. Open i
 
 ---
 
-## IPC API Setup (KiCad 10+)
+## IPC API Setup (KiCad 10.99+)
 
 pqwave uses the KiCad IPC API for cross-probe (net/part/pin selection) and
 back-annotation (stamping simulation values onto the schematic as text).  This
@@ -351,7 +351,7 @@ The KiCad control bar shows the connection state:
 
 A simple circuit with a common but silently-breaking KiCad export bug. The pipeline catches and fixes diode pin ordering, turning a wrong negative output into the correct rectified waveform.
 
-**Start here:** Open `docs/kicad/examples/bridge/bridge.kicad_sch` in KiCad Eeschema.
+**Start here:** Open `docs/kicad/examples/bridge.kicad_sch` in KiCad Eeschema.
 
 **Circuit:**
 - V1: 100 V, 100 Hz sinusoidal AC source
@@ -364,14 +364,14 @@ A simple circuit with a common but silently-breaking KiCad export bug. The pipel
 #### Step 1: Set Up and Simulate
 
 1. In pqwave: **File > KiCad Bridge > Connect**.
-2. Select **`docs/kicad/examples/bridge/bridge.kicad_sch`**.
+2. Select **`docs/kicad/examples/bridge.kicad_sch`**.
 3. The bridge status bar shows: **KiCad: bridge.kicad_sch** (green).
 4. Click **Simulate Now**.
 5. The pipeline runs and loads results.
 
 **Or via API:**
 ```python
-api.kicad_connect("docs/kicad/examples/bridge/bridge.kicad_sch")
+api.kicad_connect("docs/kicad/examples/bridge.kicad_sch")
 api.kicad_simulate()
 ```
 

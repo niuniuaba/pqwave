@@ -186,6 +186,8 @@ class KiCadBridge(SchematicBridge):
           is auto-detected, and ``False`` is returned when no session can be
           attached.
         """
+        # A failed reconnect must not keep reporting the previous schematic.
+        self._connected_path = None
         explicit = os.path.abspath(sch_path) if sch_path else ""
         if explicit and not os.path.isfile(explicit):
             _log.error("Schematic not found: %s", sch_path)

@@ -93,15 +93,20 @@ class KiCadProbe:
     def resolve_pin_number(self, symbol: Any, pin: str) -> str | None:
         """Map a pin name or number to its number, or None.
 
-        ``pin.name`` is matched first, then ``pin.number``.
+        ``pin.name`` is matched first, then ``pin.number``. This method is
+        read-only and never raises: a symbol without a usable ``definition``
+        or ``pins`` resolves to None.
         """
-        pins = symbol.definition.pins
-        for candidate in pins:
-            if candidate.name == pin:
-                return candidate.number
-        for candidate in pins:
-            if candidate.number == pin:
-                return candidate.number
+        try:
+            pins = symbol.definition.pins
+            for candidate in pins:
+                if candidate.name == pin:
+                    return candidate.number
+            for candidate in pins:
+                if candidate.number == pin:
+                    return candidate.number
+        except (AttributeError, TypeError):
+            return None
         return None
 
     # ---- commands --------------------------------------------------------
