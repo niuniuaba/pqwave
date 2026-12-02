@@ -9,10 +9,15 @@ menu bar, menus, toolbars, and status bar, centralizing UI element creation
 and action management.
 """
 
+import logging
 from typing import Optional
 
 from PyQt6.QtWidgets import QMenuBar, QMenu, QToolBar, QStatusBar, QLabel, QStyle
-from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QIcon
+from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QPalette
+
+from pqwave.ui.icons import TOOLBAR_ICONS, load_icon
+
+logger = logging.getLogger(__name__)
 
 
 class MenuManager:
@@ -740,28 +745,31 @@ class MenuManager:
 
         self.menubar.addMenu(help_menu)
 
-    @staticmethod
-    def _make_icon(theme_name: str, fallback: QStyle.StandardPixmap, style) -> QIcon:
-        """Create a QIcon from theme with QStyle fallback."""
-        if QIcon.hasThemeIcon(theme_name):
-            return QIcon.fromTheme(theme_name)
-        return style.standardIcon(fallback)
-
     def _create_toolbar(self):
-        """Create toolbar with actions using system icon theme."""
+        """Create the toolbar with bundled, palette-tinted icons."""
         style = self.parent.style()
         SI = QStyle.StandardPixmap  # shorthand
+        palette = self.parent.palette()
+        normal = palette.color(QPalette.ColorRole.WindowText)
+        disabled = palette.color(
+            QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText
+        )
 
         def add_action(
             key: str,
             text: str,
             tooltip: str,
-            theme: str,
             fallback: QStyle.StandardPixmap,
             checkable: bool = False,
             checked: bool = False,
         ):
-            icon = self._make_icon(theme, fallback, style)
+            asset = TOOLBAR_ICONS.get(key)
+            icon = load_icon(asset, normal, disabled) if asset else None
+            if icon is None:
+                logger.warning(
+                    "Bundled toolbar icon missing for %s; using QStyle fallback", key
+                )
+                icon = style.standardIcon(fallback)
             action = QAction(icon, text, self.parent)
             action.setToolTip(tooltip)
             action.setCheckable(checkable)
@@ -776,7 +784,6 @@ class MenuManager:
             "open_file",
             "Open File",
             "Open data (.raw/.qraw/.vcd) or project (.json) file",
-            "document-open",
             SI.SP_DialogOpenButton,
         )
 
@@ -785,7 +792,6 @@ class MenuManager:
             "open_new_window",
             "Open New Window",
             "Open new window",
-            "window-new",
             SI.SP_ComputerIcon,
         )
 
@@ -794,7 +800,6 @@ class MenuManager:
             "save_current_state",
             "Save Project",
             "Save project file (Ctrl+S)",
-            "document-save",
             SI.SP_DialogSaveButton,
         )
 
@@ -803,7 +808,6 @@ class MenuManager:
             "save_as_data_file",
             "Save As Data File",
             "Save displayed traces to data file",
-            "document-save-as",
             SI.SP_DialogSaveButton,
         )
 
@@ -811,7 +815,7 @@ class MenuManager:
 
         # Zoom In
         self.zoom_in_action_toolbar = add_action(
-            "zoom_in_toolbar", "Zoom In", "Zoom in (Ctrl+=)", "zoom-in", SI.SP_ArrowUp
+            "zoom_in_toolbar", "Zoom In", "Zoom in (Ctrl+=)", SI.SP_ArrowUp
         )
 
         # Zoom Out
@@ -819,7 +823,6 @@ class MenuManager:
             "zoom_out_toolbar",
             "Zoom Out",
             "Zoom out (Ctrl+-)",
-            "zoom-out",
             SI.SP_ArrowDown,
         )
 
@@ -828,7 +831,6 @@ class MenuManager:
             "zoom_to_fit_toolbar",
             "Zoom to Fit",
             "Auto-range all axes (Ctrl+0)",
-            "zoom-fit-best",
             SI.SP_BrowserReload,
         )
 
@@ -837,7 +839,6 @@ class MenuManager:
             "auto_range_x_toolbar",
             "Auto-range X-axis",
             "Auto-range X-axis",
-            "zoom-fit-width",
             SI.SP_ArrowRight,
         )
 
@@ -846,7 +847,6 @@ class MenuManager:
             "auto_range_y_toolbar",
             "Auto-range Y-axis",
             "Auto-range Y1 & Y2 axes",
-            "zoom-fit-height",
             SI.SP_ArrowDown,
         )
 
@@ -855,7 +855,6 @@ class MenuManager:
             "zoom_box_toolbar",
             "Zoom Box",
             "Rectangle zoom mode (toggle)",
-            "select-rectangular",
             SI.SP_FileDialogContentsView,
             checkable=True,
         )
@@ -865,7 +864,6 @@ class MenuManager:
             "toggle_grids_toolbar",
             "Toggle Grids",
             "Toggle grid visibility (Ctrl+G)",
-            "view-grid",
             SI.SP_FileDialogDetailedView,
             checkable=True,
             checked=True,
@@ -876,7 +874,6 @@ class MenuManager:
             "toggle_cross_hair_toolbar",
             "Toggle Cross-hair",
             "Toggle cross-hair cursor (click to place marks)",
-            "cursor-cross",
             SI.SP_DialogHelpButton,
             checkable=True,
         )
@@ -888,7 +885,6 @@ class MenuManager:
             "toggle_x_cursor_a",
             "Xa",
             "Toggle X cursor A",
-            "go-first",
             SI.SP_MediaSeekBackward,
             checkable=True,
         )
@@ -896,7 +892,6 @@ class MenuManager:
             "toggle_x_cursor_b",
             "Xb",
             "Toggle X cursor B",
-            "go-last",
             SI.SP_MediaSeekForward,
             checkable=True,
         )
@@ -904,7 +899,6 @@ class MenuManager:
             "toggle_y_cursor_A",
             "YA",
             "Toggle Y cursor A",
-            "go-top",
             SI.SP_ArrowUp,
             checkable=True,
         )
@@ -912,7 +906,6 @@ class MenuManager:
             "toggle_y_cursor_B",
             "YB",
             "Toggle Y cursor B",
-            "go-bottom",
             SI.SP_ArrowDown,
             checkable=True,
         )
