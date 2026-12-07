@@ -533,6 +533,7 @@ class ApplicationState:
             self.current_dataset_idx -= 1
         elif self.current_dataset_idx >= len(self.datasets):
             self.current_dataset_idx = max(0, len(self.datasets) - 1)
+        self._refresh_dataset_labels()
         return True
 
     def set_current_dataset(self, dataset_idx: int) -> bool:

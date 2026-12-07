@@ -37,6 +37,31 @@ def test_remove_requires_disambiguation(tmp_path):
     assert [t.dataset_key for t in state.traces] == ["s1#0.0"]
 
 
+def test_set_trace_forwards_dataset_key(tmp_path):
+    api, state = _session(tmp_path)
+    events = []
+    api.set_mutation_callback(
+        lambda action, **kwargs: events.append((action, kwargs))
+    )
+
+    result = api.set_trace("i(vd)", width=3, dataset="s1#1.0")
+
+    assert events == [
+        (
+            "set_trace",
+            {
+                "name": "i(vd)",
+                "height": None,
+                "width": 3,
+                "color": None,
+                "alias": None,
+                "dataset": "s1#1.0",
+            },
+        )
+    ]
+    assert result["dataset"] == "s1#1.0"
+
+
 def test_add_overlay_gui_returns_dispatch_acknowledgement(tmp_path):
     api, state = _session(tmp_path)
     events = []

@@ -1531,10 +1531,12 @@ class TraceManager(QtCore.QObject):
                 ds = self.active_dataset
             if ds is not None:
                 x_data = ds.get_variable_data(x_var_name)
-            elif self.raw_file is not None:
+            elif self.raw_file is not None and not trace.dataset_key:
+                # Legacy traces only: a keyed trace whose dataset has gone
+                # missing must not borrow the most recently opened file's
+                # column.  Leave x_data unset so the warning branch skips it.
                 x_data = self.raw_file.get_variable_data(
-                    x_var_name,
-                    trace.dataset_idx if trace.dataset_key else self.current_dataset,
+                    x_var_name, self.current_dataset
                 )
             else:
                 x_data = None

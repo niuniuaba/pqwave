@@ -50,6 +50,25 @@ def test_remove_uses_key_not_local_index(tmp_path):
     assert state.panels["p"].traces == [t2]
     assert state.datasets[0] is ds2
 
+def test_remove_dataset_renumbers_surviving_labels(tmp_path):
+    """Removing a dataset must close the duplicate-label gap, not leave (3)."""
+    state = ApplicationState()
+    ds1, _ = _ds(tmp_path, "out.raw", 4.5, "s1")
+    ds2, _ = _ds(tmp_path, "out.raw", 4.5, "s2")
+    ds3, _ = _ds(tmp_path, "out.raw", 4.5, "s3")
+    state.add_dataset(ds1); state.add_dataset(ds2); state.add_dataset(ds3)
+    assert state.datasets[1].label.endswith(" (2)")
+    assert state.datasets[2].label.endswith(" (3)")
+
+    assert state.remove_dataset(1)
+
+    labels = [d.label for d in state.datasets]
+    assert len(labels) == 2
+    assert not labels[0].endswith(" (2)")
+    assert labels[1].endswith(" (2)")
+    assert all("(3)" not in lbl for lbl in labels)
+
+
 def test_source_file_id_round_trip():
     sf = SourceFile(path="/x/a.raw", file_type="raw", id="abc")
     assert SourceFile.from_dict(sf.to_dict()).id == "abc"

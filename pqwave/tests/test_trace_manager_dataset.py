@@ -32,6 +32,27 @@ def test_same_expression_coexists_once_per_dataset(qapp, tmp_path):
     assert len(tm.state_traces) == 2
 
 
+def test_keyed_trace_with_missing_dataset_does_not_borrow_raw_file_x(qapp, tmp_path):
+    """A keyed trace must not read X from whichever file is currently open."""
+    state, tm = _tm(qapp, tmp_path)
+    trace = tm.add_trace("i(vd)", "v-sweep", dataset=state.datasets[0])
+    assert trace is not None
+    original_x = trace.x_data.copy()
+
+    # Opening another file replaces the legacy raw_file, and the trace's
+    # dataset key is no longer in the registry.
+    foreign = tmp_path / "foreign.raw"
+    write_binary_raw(foreign, [dc_plot("F", 99.0)])
+    tm.set_raw_file(RawFile(str(foreign), source_id="s2"))
+    state.datasets.clear()
+
+    # v(g) exists in the foreign file at a different column and has the same
+    # length as the trace, so the old fallback would have adopted it.
+    tm.update_x_variable("v(g)")
+
+    assert np.array_equal(trace.x_data, original_x)
+
+
 def test_duplicate_within_one_dataset_is_refused(qapp, tmp_path):
     state, tm = _tm(qapp, tmp_path)
     assert tm.add_trace("i(vd)", "v-sweep", dataset=state.datasets[0]) is not None

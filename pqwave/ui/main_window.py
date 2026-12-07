@@ -707,6 +707,7 @@ class MainWindow(QMainWindow):
                 width=kwargs.get("width"),
                 color=kwargs.get("color"),
                 alias=kwargs.get("alias"),
+                dataset=kwargs.get("dataset"),
             )
 
         elif action == "digital":
@@ -4883,27 +4884,54 @@ class MainWindow(QMainWindow):
         width: int = None,
         color: tuple = None,
         alias: str = None,
+        dataset: str | None = None,
     ) -> bool:
-        """Set trace properties by name. Returns True if trace was found."""
+        """Set trace properties by name. Returns True if trace was found.
+
+        ``dataset`` optionally restricts the match to one dataset key, so the
+        same expression plotted per dataset can be addressed individually.
+        """
         tm = self.trace_manager
         if tm is None:
             return False
         import pyqtgraph as pg
         from PyQt6.QtGui import QColor
 
+        def _row_in_dataset(i: int) -> bool:
+            if dataset is None:
+                return True
+            if i < len(tm.state_traces):
+                return tm.state_traces[i].dataset_key == dataset
+            return False
+
         # Find the trace by expression or alias
-        row = next((i for i, (v, _, _) in enumerate(tm.traces) if v == name), None)
+        row = next(
+            (
+                i
+                for i, (v, _, _) in enumerate(tm.traces)
+                if v == name and _row_in_dataset(i)
+            ),
+            None,
+        )
         trace_obj = None
         if row is None:
             # Not found by expression — try alias match in state.traces
-            trace_obj = next((t for t in self.state.traces if t.name == name), None)
+            trace_obj = next(
+                (
+                    t
+                    for t in self.state.traces
+                    if t.name == name
+                    and (dataset is None or t.dataset_key == dataset)
+                ),
+                None,
+            )
             if trace_obj is None:
                 return False
             row = next(
                 (
                     i
                     for i, (v, _, _) in enumerate(tm.traces)
-                    if v == trace_obj.expression
+                    if v == trace_obj.expression and _row_in_dataset(i)
                 ),
                 None,
             )
@@ -4912,7 +4940,15 @@ class MainWindow(QMainWindow):
         var, plot_item, y_axis = tm.traces[row]
 
         if trace_obj is None:
-            trace_obj = next((t for t in self.state.traces if t.name == var), None)
+            trace_obj = next(
+                (
+                    t
+                    for t in self.state.traces
+                    if t.name == var
+                    and (dataset is None or t.dataset_key == dataset)
+                ),
+                None,
+            )
         bus_bot = trace_obj.metadata.get("_bus_bot_item") if trace_obj else None
 
         if alias is not None and alias != var:
@@ -5661,7 +5697,7 @@ class MainWindow(QMainWindow):
         # Variables of the selected dataset
         ds = self._active_dataset()
         if ds is not None:
-            raw_vars = ds.get_variable_names()
+            raw_vars = ds.get_variable_names(include_derived=True)
             if raw_vars:
                 label = ds.source_label or os.path.basename(ds.raw_file.filename)
                 groups[label] = list(raw_vars)
@@ -5689,7 +5725,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            var_names = ds.get_variable_names()
+            var_names = ds.get_variable_names(include_derived=True)
         except Exception:
             logger.warning("Failed to get variable names for tree", exc_info=True)
             return
@@ -7580,7 +7616,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        var_names = ds.get_variable_names()
+        var_names = ds.get_variable_names(include_derived=True)
 
         from pqwave.analysis.nyquist import detect_nyquist_vectors
 
@@ -7642,7 +7678,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        var_names = ds.get_variable_names()
+        var_names = ds.get_variable_names(include_derived=True)
 
         from pqwave.analysis.polar import detect_polar_vectors
 
@@ -7763,7 +7799,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        var_names = ds.get_variable_names()
+        var_names = ds.get_variable_names(include_derived=True)
 
         from pqwave.ui.smith_dialog import SmithVectorDialog
 
@@ -7895,7 +7931,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        var_names = ds.get_variable_names()
+        var_names = ds.get_variable_names(include_derived=True)
 
         from pqwave.analysis.bode import detect_bode_vectors
 

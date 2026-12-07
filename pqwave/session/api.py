@@ -2238,24 +2238,37 @@ class SessionAPI:
         width: int = None,
         color: tuple = None,
         alias: str = None,
+        dataset=None,
     ) -> dict:
-        """Set properties of an existing trace by name."""
+        """Set properties of an existing trace by name.
+
+        ``dataset`` optionally restricts the match to one dataset (a key or a
+        global index) when the same expression is plotted in several datasets.
+        """
+        key = None
+        if dataset is not None:
+            key = self._resolve_dataset_key(dataset)
         if self._on_mutation:
-            self._on_mutation(
-                "set_trace",
+            kwargs = dict(
                 name=name,
                 height=height,
                 width=width,
                 color=color,
                 alias=alias,
             )
-        return {
+            if key is not None:
+                kwargs["dataset"] = key
+            self._on_mutation("set_trace", **kwargs)
+        result = {
             "name": name,
             "height": height,
             "width": width,
             "color": color,
             "alias": alias,
         }
+        if key is not None:
+            result["dataset"] = key
+        return result
 
     # ---- Cursor visibility ----
 
@@ -3055,7 +3068,7 @@ def _cmd_close_panel(session: SessionAPI):
 
 @api_command(
     "set_trace",
-    "set_trace(name, height=None, width=None, color=None, alias=None)",
+    "set_trace(name, height=None, width=None, color=None, alias=None, dataset=None)",
     "Set trace properties: height, line width, color, alias",
 )
 def _cmd_set_trace(
@@ -3065,8 +3078,11 @@ def _cmd_set_trace(
     width: int = None,
     color=None,
     alias: str = None,
+    dataset=None,
 ):
-    return session.set_trace(name, height=height, width=width, color=color, alias=alias)
+    return session.set_trace(
+        name, height=height, width=width, color=color, alias=alias, dataset=dataset
+    )
 
 
 # ---- View Templates ----

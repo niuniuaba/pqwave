@@ -32,3 +32,20 @@ def dc_plot(title, vg, n=3):
         "variables": [("v-sweep", "voltage"), ("i(vd)", "current"), ("v(g)", "voltage")],
         "rows": [[float(k * 10), -0.1 * k * 10 * vg, vg] for k in range(n)],
     }
+
+
+def ac_plot(title, n=2):
+    """Return an AC-analysis plot with complex (real/imag) binary rows.
+
+    Each row holds two doubles per variable: the real and imaginary parts of
+    ``frequency`` followed by those of ``v(out)``.
+    """
+    return {
+        "title": title,
+        "plotname": "AC Analysis",
+        "flags": "complex",
+        "variables": [("frequency", "frequency"), ("v(out)", "voltage")],
+        "rows": [
+            [float(k + 1), 0.0, 1.0 + k, 0.5 * k] for k in range(n)
+        ],
+    }
