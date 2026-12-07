@@ -151,7 +151,7 @@ git commit -m "feat: split nested DC sweeps into series"
 
 **Interfaces:**
 - Consumes: `split_plot_into_series`.
-- Produces: `RawFile(filename: str, source_id: str | None = None)`; `RawFile.source_id: str`; dataset dicts gain `key`, `source_plot_index`, `series_index`, `series_label`, `source_label`, `source_path`.
+- Produces: `RawFile(filename: str, source_id: str | None = None)`; `RawFile.source_id: str`; dataset dicts gain `key`, `source_plot_index`, `series_index`, `series_label`, `source_label`, `source_path`, `label`.
 
 - [ ] **Step 1: Write the test helper and failing tests**
 
@@ -233,7 +233,7 @@ Expected: FAIL — `len(rf.datasets) == 1` and missing keys.
 
 - Add `import uuid`; `__init__(self, filename, source_id=None)` sets `self.source_id = source_id or uuid.uuid4().hex`.
 - Add `_parse_plot_header_bytes(load_path: str, plot) -> tuple[list[dict], bool]`: open `load_path`, read `plot._fpos_header` to `plot._fpos_data`, call the existing `_parse_header_variables` on that slice. If the private offsets are absent, fall back to `plot.get_trace_names()` plus the first plot's corrected names by index.
-- In `parse()`, replace the single `_plots[0]` block with a loop over `enumerate(self.raw_data._plots)`. For each plot: read its corrected variables and `is_ac` via the helper; map each corrected name to `plot.get_trace_names()[i]` by position; `plot.read_trace_data(sp_names)`; build `data` exactly as today (keep the 500 MB memmap branch per plot); call `split_plot_into_series(plot.get_raw_properties().get("Plotname", ""), variables, data)`; for each slice append a dataset dict with `data=data[s.start:s.stop]` and the fields in the Interfaces block. `source_label = os.path.basename(filename)`, `source_path = os.path.abspath(filename)`.
+- In `parse()`, replace the single `_plots[0]` block with a loop over `enumerate(self.raw_data._plots)`. For each plot: read its corrected variables and `is_ac` via the helper; map each corrected name to `plot.get_trace_names()[i]` by position; `plot.read_trace_data(sp_names)`; build `data` exactly as today (keep the 500 MB memmap branch per plot); call `split_plot_into_series(plot.get_raw_properties().get("Plotname", ""), variables, data)`; for each slice append a dataset dict with `data=data[s.start:s.stop]` and the fields in the Interfaces block. `source_label = os.path.basename(filename)`, `source_path = os.path.abspath(filename)`, `label = f"{source_label} · {s.label}"` when `s.label` is non-empty else `source_label`.
 - Keep `_extract_spicelib_step_info()` before releasing `self.raw_data`, and keep `self._name_map` from the first plot for `get_step_trace_data`.
 - Do not change `get_variable_data`/`get_num_points`; they already index `self.datasets`.
 
