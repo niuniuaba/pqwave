@@ -53,7 +53,7 @@ from pqwave.models.raw_converter import (
     extract_traces_to_raw,
 )
 from pqwave.models.dataset import Dataset
-from pqwave.models.trace import AxisAssignment, Trace
+from pqwave.models.trace import AxisAssignment, Trace, trace_identity
 from pqwave.ui.menu_manager import MenuManager
 from pqwave.ui.control_panel import ControlPanel
 from pqwave.ui.overlay_dialog import OverlayDialog
@@ -4210,7 +4210,12 @@ class MainWindow(QMainWindow):
             if sf.file_type == "vcd":
                 self._load_vcd(sf.path, vcd_only=(self.raw_file is None))
             else:
-                self._load_raw_file(sf.path)
+                # Reuse the persisted source id so the reloaded datasets keep
+                # the keys the saved traces point at.  A project written before
+                # ids existed has no id; mint one and it sticks for next save.
+                if not sf.id:
+                    sf.id = uuid.uuid4().hex
+                self._load_raw_file(sf.path, source_id=sf.id)
 
         # Restore per-panel state
         if "panels" in data:
@@ -6801,24 +6806,56 @@ class MainWindow(QMainWindow):
         self._restoring_state = False
 
     def _restore_traces_from_data(self, saved_traces: list, x_var: str) -> None:
-        """Re-create traces from saved data and restore visual properties."""
+        """Re-create traces from saved data and restore visual properties.
+
+        Traces are bound to the dataset named by their persisted
+        ``dataset_key``, whose embedded source id is stable across a project
+        move.  Legacy traces saved without a key fall back to the current
+        dataset and expression-only property matching.
+        """
+        by_key = {
+            ds.key: ds for ds in self.state.datasets if getattr(ds, "key", "")
+        }
         failed_expressions = []
         for t_data in saved_traces:
             expression = t_data.get("expression", "")
             if not expression:
                 continue
 
+            dataset_key = t_data.get("dataset_key", "")
+            if dataset_key:
+                dataset = by_key.get(dataset_key)
+                if dataset is None:
+                    # The saved source did not come back; report it like an
+                    # evaluation failure instead of binding a foreign dataset.
+                    failed_expressions.append(
+                        f"{expression}: dataset {dataset_key!r} not loaded"
+                    )
+                    logger.warning(
+                        "Failed to restore trace '%s': dataset key %r not "
+                        "found after load",
+                        expression,
+                        dataset_key,
+                    )
+                    continue
+            else:
+                dataset = self.state.current_dataset
+
             y_axis_str = t_data.get("y_axis", "Y1")
             y_axis = AxisAssignment.Y1 if y_axis_str == "Y1" else AxisAssignment.Y2
             color = tuple(t_data.get("color", (0, 0, 255)))
+            # The variable that supplied X is saved with the trace; fall back
+            # to the panel's X variable for traces saved before it was kept.
+            trace_x_var = (t_data.get("metadata") or {}).get("x_var") or x_var
 
             error_out = []
             trace = self.trace_manager.add_trace(
                 expression=expression,
-                x_var_name=x_var,
+                x_var_name=trace_x_var,
                 y_axis=y_axis,
                 custom_color=color,
                 error_out=error_out,
+                dataset=dataset,
             )
             if trace is None:
                 detail = error_out[0] if error_out else "unknown error"
@@ -6835,18 +6872,30 @@ class MainWindow(QMainWindow):
                 joined,
             )
 
-        # Apply saved visual properties (name alias, line width, visibility)
+        # Apply saved visual properties (name alias, line width, visibility).
+        # Match on the stable (dataset_key, expression, y_axis) identity first;
+        # legacy traces saved without a key keep the expression-only rule.
+        by_identity = {trace_identity(t): t for t in self.state.traces}
         for saved_t in saved_traces:
             expr = saved_t.get("expression", "")
             if not expr:
                 continue
-            for st in self.state.traces:
-                if st.expression == expr:
-                    st.name = saved_t.get("name", expr)
-                    st.line_width = saved_t.get("line_width", 1.0)
-                    st.visible = saved_t.get("visible", True)
-                    st.selected = saved_t.get("selected", False)
-                    break
+            dataset_key = saved_t.get("dataset_key", "")
+            if dataset_key:
+                target = by_identity.get(
+                    (dataset_key, expr, saved_t.get("y_axis", "Y1"))
+                )
+            else:
+                target = next(
+                    (st for st in self.state.traces if st.expression == expr),
+                    None,
+                )
+            if target is None:
+                continue
+            target.name = saved_t.get("name", expr)
+            target.line_width = saved_t.get("line_width", 1.0)
+            target.visible = saved_t.get("visible", True)
+            target.selected = saved_t.get("selected", False)
 
         # Update plot-item pens and names to match state traces
         for i, (_, plot_item, _y_axis) in enumerate(self.trace_manager.traces):
