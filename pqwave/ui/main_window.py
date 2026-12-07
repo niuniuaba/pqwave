@@ -239,6 +239,10 @@ class MainWindow(QMainWindow):
         self.color_manager = ColorManager()
 
         self.panel_grid = PanelGrid(self.state, self.color_manager)
+        # ApplicationState.active_panel_id is process-global; make this window's
+        # panel the one state-routed trace operations address until the user
+        # clicks elsewhere (otherwise a second window writes into the first's panel).
+        self.state.active_panel_id = self.panel_grid.active_panel_id
         self.control_panel = ControlPanel()
         self.mc_control_bar = None  # Created when MC data is loaded
         # Lepton-EDA bridge
@@ -3088,8 +3092,12 @@ class MainWindow(QMainWindow):
         # Sync Qt items with surviving state traces for all panels
         for panel in self.panel_grid.panels.values():
             panel.trace_manager.rebuild_from_state()
+        # remove_dataset clamped current_dataset_idx; rebind to that selection.
+        self._bind_active_dataset()
         self._update_dataset_combo()
         self._update_variable_combo()
+        self._update_var_tree()
+        self._update_dataset_label()
         self.auto_range_x()
         self.auto_range_y()
 
@@ -4278,6 +4286,7 @@ class MainWindow(QMainWindow):
             logger.warning("save_as_data_file: no active panel")
             return
         tm = panel.trace_manager
+        active_dataset = tm.active_dataset
         raw_file = tm.raw_file
         vcd_file = tm.vcd_file
 
@@ -4388,8 +4397,10 @@ class MainWindow(QMainWindow):
                         x_var = "frequency"
                     elif x_var:
                         try:
-                            x_var_data = raw_file.get_variable_data(
-                                x_var, self.state.current_dataset_idx
+                            x_var_data = (
+                                active_dataset.get_variable_data(x_var)
+                                if active_dataset is not None
+                                else raw_file.get_variable_data(x_var, 0)
                             )
                         except Exception as e:
                             logger.warning(
@@ -4405,7 +4416,11 @@ class MainWindow(QMainWindow):
                         output_is_ac=is_ac,
                         x_var_name=x_var,
                         x_var_data=x_var_data,
-                        dataset_idx=self.state.current_dataset_idx,
+                        dataset_idx=(
+                            active_dataset.dataset_idx
+                            if active_dataset is not None
+                            else 0
+                        ),
                     )
                 else:
                     # VCD-only → raw format: build data array from traces
@@ -5344,47 +5359,79 @@ class MainWindow(QMainWindow):
 
     # Raw file handling
 
-    def _load_raw_file(self, filename):
-        """Load raw file and update UI."""
-        try:
-            # 1. Parse the new file (does NOT touch self.raw_file yet)
-            new_raw_file = RawFile(filename)
+    def _load_raw_file(self, filename: str, source_id: Optional[str] = None):
+        """Load raw file and update UI.
 
-            # 2. Replace self.raw_file (old one stays alive via existing datasets)
+        Datasets from every loaded file share ``state.datasets``.  Both the
+        source registry entry and the stable ``source_id`` are resolved before
+        parsing so a reload of the same file keeps its dataset keys (and the
+        traces bound to them).
+        """
+        try:
+            # 1. Resolve the source entry first: the parser needs its stable id.
+            from pqwave.models.state import SourceFile
+
+            abs_path = os.path.abspath(filename)
+            source = next(
+                (s for s in self.state.source_files if s.path == abs_path), None
+            )
+            if source is None:
+                source = SourceFile(
+                    path=abs_path,
+                    file_type="raw",
+                    id=source_id or uuid.uuid4().hex,
+                )
+                self.state.source_files.append(source)
+                self._update_save_as_enabled()
+            elif not source.id:
+                source.id = source_id or uuid.uuid4().hex
+
+            # 2. Parse the new file
+            new_raw_file = RawFile(filename, source_id=source.id)
+
+            # 3. Replace self.raw_file (old one stays alive via existing datasets)
             self.raw_file = new_raw_file
             # Update window registry mapping
             self._update_window_registry_raw_file(filename)
 
-            # 3. Populate UI with new data (appends to existing)
-            for i in range(len(self.raw_file.datasets)):
-                dataset = Dataset(self.raw_file, i)
+            # 4. Populate the registry; keys already present are replacements.
+            first_load = not self.state.datasets
+            existing_keys = {
+                getattr(ds, "key", "") for ds in self.state.datasets
+            }
+            replaced_keys: set[str] = set()
+            for i in range(len(new_raw_file.datasets)):
+                dataset = Dataset(new_raw_file, i)
+                if dataset.key and dataset.key in existing_keys:
+                    replaced_keys.add(dataset.key)
                 self.state.add_dataset(dataset)
 
-            # Set current dataset to most recent (only if no dataset was active)
-            if self.state.datasets:
-                if len(self.state.datasets) == len(self.raw_file.datasets):
-                    # First file loaded — set defaults
-                    self.state.current_dataset_idx = 0
-                    var_names = self.raw_file.get_variable_names(0)
-                    if var_names:
-                        self.state.current_x_var = var_names[0]
-                        logger.info(
-                            f"Auto-set X variable to: {self.state.current_x_var}"
-                        )
-                        self.axis_manager.set_axis_label(
-                            AxisId.X, self.state.current_x_var
-                        )
-                # On append, keep current_dataset_idx unchanged and do not
-                # reset X variable — the user chose their context deliberately.
+            for panel in self.panel_grid.panels.values():
+                panel.trace_manager.refresh_traces_for_keys(replaced_keys)
 
-            # Update control panel
+            # 5. Bind every panel to the selected dataset.
+            if first_load and self.state.datasets:
+                self.state.current_dataset_idx = 0
+                var_names = self._active_dataset().get_variable_names()
+                if var_names:
+                    self.state.current_x_var = var_names[0]
+                    logger.info(
+                        f"Auto-set X variable to: {self.state.current_x_var}"
+                    )
+                    self.axis_manager.set_axis_label(
+                        AxisId.X, self.state.current_x_var
+                    )
+            # On append, keep current_dataset_idx unchanged and do not reset X —
+            # the user chose their context deliberately.
+            self._bind_active_dataset()
+            if self.state.current_dataset is None:
+                self.trace_manager.set_raw_file(self.raw_file)
+
+            # 6. Update control panel
             self._update_dataset_combo()
             self._update_variable_combo()
             self._update_var_tree()
             self.control_panel.clear_expression()  # Clear trace expression for new file
-
-            # Set raw file reference in trace manager
-            self.trace_manager.set_raw_file(self.raw_file)
 
             # Update trace manager with current log mode settings from state
             self._update_trace_manager_log_modes()
@@ -5400,17 +5447,6 @@ class MainWindow(QMainWindow):
             self._update_dataset_label()
 
             logger.info(f"Successfully loaded: {filename}")
-
-            # Track source file
-            from pqwave.models.state import SourceFile
-
-            abs_path = os.path.abspath(filename)
-            existing = [s for s in self.state.source_files if s.path == abs_path]
-            if not existing:
-                self.state.source_files.append(
-                    SourceFile(path=abs_path, file_type="raw")
-                )
-                self._update_save_as_enabled()
 
             # Step hint for multi-run files opened flat
             if hasattr(self.raw_file, "step_count") and self.raw_file.step_count > 1:
@@ -5471,14 +5507,38 @@ class MainWindow(QMainWindow):
                 len(self.state.source_files) <= 1
             )
 
+    def _active_dataset(self) -> Optional[Dataset]:
+        """Return the dataset selected in the control panel, if any."""
+        return self.state.current_dataset
+
+    def _bind_active_dataset(self) -> None:
+        """Point every panel's trace manager at the selected dataset.
+
+        The panels must all evaluate against the one dataset the control panel
+        names, whichever file it came from.  When no dataset remains, clear the
+        binding so a stale reference cannot be evaluated.
+        """
+        ds = self._active_dataset()
+        for panel in self.panel_grid.panels.values():
+            tm = panel.trace_manager
+            if ds is not None:
+                tm.set_active_dataset(ds)
+            else:
+                tm.active_dataset = None
+                tm.set_raw_file(None)
+
     def _update_dataset_combo(self):
-        """Update dataset combo box in control panel."""
-        if self.raw_file:
-            datasets = []
-            for i, dataset in enumerate(self.raw_file.datasets):
-                plotname = dataset.get("plotname", f"Dataset {i+1}")
-                datasets.append(f"Dataset {i+1}: {plotname}")
-            self.control_panel.set_datasets(datasets)
+        """Update dataset combo box in control panel from the registry."""
+        combo = self.control_panel.dataset_combo
+        labels = [ds.label for ds in self.state.datasets]
+        combo.blockSignals(True)
+        try:
+            self.control_panel.set_datasets(labels)
+            idx = self.state.current_dataset_idx
+            if 0 <= idx < len(labels):
+                combo.setCurrentIndex(idx)
+        finally:
+            combo.blockSignals(False)
 
     def _update_variable_combo(self):
         """Update variable combo box in control panel (grouped by source)."""
@@ -5490,11 +5550,12 @@ class MainWindow(QMainWindow):
         """Build and return the variable groups dict (shared with _update_variable_combo)."""
         groups: dict[str, list[str]] = {}
 
-        # Raw file vectors
-        if self.raw_file and self.state.current_dataset_idx is not None:
-            raw_vars = self.raw_file.get_variable_names(self.state.current_dataset_idx)
+        # Variables of the selected dataset
+        ds = self._active_dataset()
+        if ds is not None:
+            raw_vars = ds.get_variable_names()
             if raw_vars:
-                label = os.path.basename(self.raw_file.filename)
+                label = ds.source_label or os.path.basename(ds.raw_file.filename)
                 groups[label] = list(raw_vars)
 
         # VCD vectors (from all panels, deduplicated)
@@ -5515,11 +5576,12 @@ class MainWindow(QMainWindow):
     def _update_var_tree(self):
         """Populate the variable browser tree with variables from the current dataset."""
         self._var_tree.clear()
-        if not self.raw_file or self.state.current_dataset_idx is None:
+        ds = self._active_dataset()
+        if ds is None:
             return
 
         try:
-            var_names = self.raw_file.get_variable_names(self.state.current_dataset_idx)
+            var_names = ds.get_variable_names()
         except Exception:
             logger.warning("Failed to get variable names for tree", exc_info=True)
             return
@@ -5528,7 +5590,7 @@ class MainWindow(QMainWindow):
             return
 
         # Add a root item (source file name)
-        label = os.path.basename(self.raw_file.filename)
+        label = ds.source_label or os.path.basename(ds.raw_file.filename)
         root = QTreeWidgetItem(self._var_tree, [label])
         root.setExpanded(True)
         font = root.font(0)
@@ -5541,12 +5603,9 @@ class MainWindow(QMainWindow):
 
     def _update_dataset_label(self):
         """Update dataset label in status bar."""
-        if self.raw_file and self.raw_file.datasets:
-            total_datasets = len(self.raw_file.datasets)
-            current_dataset = self.state.current_dataset_idx + 1
-            self.menu_manager.update_dataset_label(
-                f"{current_dataset}/{total_datasets}"
-            )
+        ds = self._active_dataset()
+        if ds is not None:
+            self.menu_manager.update_dataset_label(ds.label)
         else:
             self.menu_manager.update_dataset_label("-")
 
@@ -5555,15 +5614,16 @@ class MainWindow(QMainWindow):
     @pyqtSlot(int)
     def _on_dataset_changed(self, index):
         """Handle dataset selection change."""
-        self.state.current_dataset_idx = index
-        self.trace_manager.set_current_dataset(index)
+        if not (0 <= index < len(self.state.datasets)):
+            return
+        ds = self.state.datasets[index]
+        self.state.set_current_dataset(index)
+        self._bind_active_dataset()
         self._update_variable_combo()
         self._update_var_tree()
         self._update_dataset_label()
         # Clear trace expression as previous expression may not be valid for new dataset
         self.control_panel.clear_expression()
-
-        # TODO: Update traces for new dataset
 
     @pyqtSlot(str)
     def _on_vector_selected(self, vector):
@@ -5751,10 +5811,9 @@ class MainWindow(QMainWindow):
             self.axis_manager.set_axis_label(AxisId.X, x_var)
 
             # Update all existing traces with the new X variable data
-            if self.raw_file and self.state.current_dataset_idx is not None:
-                x_data = self.raw_file.get_variable_data(
-                    x_var, self.state.current_dataset_idx
-                )
+            ds = self._active_dataset()
+            if ds is not None:
+                x_data = ds.get_variable_data(x_var)
                 if x_data is not None:
                     self.axis_manager.auto_range_x_from_data(x_data, x_var)
                 else:
@@ -6289,8 +6348,9 @@ class MainWindow(QMainWindow):
             return self.state.current_x_var
 
         # Otherwise return first variable if available
-        if self.raw_file and self.state.current_dataset_idx is not None:
-            var_names = self.raw_file.get_variable_names(self.state.current_dataset_idx)
+        ds = self._active_dataset()
+        if ds is not None:
+            var_names = ds.get_variable_names()
             if var_names:
                 return var_names[0]
         return None
@@ -6303,16 +6363,17 @@ class MainWindow(QMainWindow):
 
         Returns (x_data, y_data) as numpy arrays, or None if not found.
         """
-        if self.raw_file is None or self.state.current_dataset_idx is None:
+        ds = self._active_dataset()
+        if ds is None:
             return None
 
-        y_data = self.raw_file.get_variable_data(name, self.state.current_dataset_idx)
+        y_data = ds.get_variable_data(name)
         if y_data is None:
             # Try evaluating as an expression (e.g., v(ac_p)-v(ac_n))
             try:
                 from pqwave.models.expression import ExprEvaluator
 
-                evaluator = ExprEvaluator(self.raw_file, self.state.current_dataset_idx)
+                evaluator = ExprEvaluator(ds.raw_file, ds.dataset_idx)
                 y_data = evaluator.evaluate(name)
             except Exception:
                 return None
@@ -6323,13 +6384,9 @@ class MainWindow(QMainWindow):
         x_var = self._get_current_x_var()
         x_data = None
         if x_var:
-            x_data = self.raw_file.get_variable_data(
-                x_var, self.state.current_dataset_idx
-            )
+            x_data = ds.get_variable_data(x_var)
         if x_data is None:
-            x_data = self.raw_file.get_variable_data(
-                "time", self.state.current_dataset_idx
-            )
+            x_data = ds.get_variable_data("time")
         if x_data is None:
             x_data = np.arange(len(y_data))
 
@@ -7310,12 +7367,12 @@ class MainWindow(QMainWindow):
         panel = self.panel_grid.get_active_panel()
         if panel is None:
             return
-        if self.raw_file is None or self.state.current_dataset_idx is None:
+        ds = self._active_dataset()
+        if ds is None:
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        dataset_idx = self.state.current_dataset_idx
-        var_names = self.raw_file.get_variable_names(dataset_idx)
+        var_names = ds.get_variable_names()
 
         from pqwave.analysis.nyquist import detect_nyquist_vectors
 
@@ -7329,8 +7386,8 @@ class MainWindow(QMainWindow):
 
         real_var, imag_var = dlg.selected_pair()
 
-        real_data = self.raw_file.get_variable_data(real_var, dataset_idx)
-        imag_data = self.raw_file.get_variable_data(imag_var, dataset_idx)
+        real_data = ds.get_variable_data(real_var)
+        imag_data = ds.get_variable_data(imag_var)
         if real_data is None or imag_data is None:
             QMessageBox.warning(self, "Data Error", "Could not read vector data.")
             return
@@ -7372,12 +7429,12 @@ class MainWindow(QMainWindow):
         panel = self.panel_grid.get_active_panel()
         if panel is None:
             return
-        if self.raw_file is None or self.state.current_dataset_idx is None:
+        ds = self._active_dataset()
+        if ds is None:
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        dataset_idx = self.state.current_dataset_idx
-        var_names = self.raw_file.get_variable_names(dataset_idx)
+        var_names = ds.get_variable_names()
 
         from pqwave.analysis.polar import detect_polar_vectors
 
@@ -7390,8 +7447,8 @@ class MainWindow(QMainWindow):
             return
 
         mag_var, phase_var = dlg.selected_pair()
-        mag_data = self.raw_file.get_variable_data(mag_var, dataset_idx)
-        phase_data = self.raw_file.get_variable_data(phase_var, dataset_idx)
+        mag_data = ds.get_variable_data(mag_var)
+        phase_data = ds.get_variable_data(phase_var)
         if mag_data is None or phase_data is None:
             QMessageBox.warning(self, "Data Error", "Could not read vector data.")
             return
@@ -7493,12 +7550,12 @@ class MainWindow(QMainWindow):
         panel = self.panel_grid.get_active_panel()
         if panel is None:
             return
-        if self.raw_file is None or self.state.current_dataset_idx is None:
+        ds = self._active_dataset()
+        if ds is None:
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        dataset_idx = self.state.current_dataset_idx
-        var_names = self.raw_file.get_variable_names(dataset_idx)
+        var_names = ds.get_variable_names()
 
         from pqwave.ui.smith_dialog import SmithVectorDialog
 
@@ -7508,7 +7565,7 @@ class MainWindow(QMainWindow):
 
         var_name = dlg.selected_vector()
         z0 = dlg.reference_impedance()
-        z_data = self.raw_file.get_variable_data(var_name, dataset_idx)
+        z_data = ds.get_variable_data(var_name)
         if z_data is None:
             QMessageBox.warning(self, "Data Error", "Could not read vector data.")
             return
@@ -7625,12 +7682,12 @@ class MainWindow(QMainWindow):
         panel = self.panel_grid.get_active_panel()
         if panel is None:
             return
-        if self.raw_file is None or self.state.current_dataset_idx is None:
+        ds = self._active_dataset()
+        if ds is None:
             self.statusBar().showMessage("No data loaded", 3000)
             return
 
-        dataset_idx = self.state.current_dataset_idx
-        var_names = self.raw_file.get_variable_names(dataset_idx)
+        var_names = ds.get_variable_names()
 
         from pqwave.analysis.bode import detect_bode_vectors
 
@@ -7644,15 +7701,15 @@ class MainWindow(QMainWindow):
 
         mag_var, phase_var, freq_var = dlg.selected_vectors()
 
-        mag_data = self.raw_file.get_variable_data(mag_var, dataset_idx)
-        phase_data = self.raw_file.get_variable_data(phase_var, dataset_idx)
+        mag_data = ds.get_variable_data(mag_var)
+        phase_data = ds.get_variable_data(phase_var)
         if mag_data is None or phase_data is None:
             QMessageBox.warning(self, "Data Error", "Could not read vector data.")
             return
 
         freq_data = None
         if freq_var:
-            freq_data = self.raw_file.get_variable_data(freq_var, dataset_idx)
+            freq_data = ds.get_variable_data(freq_var)
 
         from pqwave.analysis.bode import compute_bode
 
@@ -8119,10 +8176,13 @@ class MainWindow(QMainWindow):
         # Search all panels for a raw_file that contains the trace.
         for p in self.panel_grid.panels.values():
             tm = p.trace_manager
-            if tm.raw_file is None:
-                continue
             try:
-                data = tm.raw_file.get_variable_data(trace_name)
+                if tm.active_dataset is not None:
+                    data = tm.active_dataset.get_variable_data(trace_name)
+                elif tm.raw_file is not None:
+                    data = tm.raw_file.get_variable_data(trace_name)
+                else:
+                    continue
                 if data is not None and len(data) > 0:
                     return data
             except Exception:
