@@ -266,10 +266,12 @@ narrow the pre-selection.
 - `datasets=None` → the current dataset; `"all"` → every dataset; otherwise a list
   of global indices or dataset keys;
 - resolves the X variable per dataset (`x=None` uses the current X);
-- returns the created trace identities (`expression`, `dataset_key`, `axis`) and a
-  list of skipped datasets with reasons;
-- GUI mode emits an `add_overlay` mutation; headless mode creates `Trace` objects
-  directly with `dataset_key` and metadata.
+- headless mode creates `Trace` objects directly with `dataset_key` and metadata
+  and returns the created trace identities (`expression`, `dataset_key`, `axis`)
+  plus a list of skipped datasets with reasons;
+- GUI mode emits an `add_overlay` mutation whose application is asynchronous, so
+  it returns `{"status": "dispatched", "requested": [<dataset keys>]}` and claims
+  no outcome.
 
 `datasets()` gains `key` and `label` for each entry; `add()` keeps its current
 behaviour and signature.

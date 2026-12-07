@@ -820,7 +820,10 @@ git commit -m "feat: add the dataset overlay action"
 - Test: `pqwave/tests/test_api_overlay.py`
 
 **Interfaces:**
-- `SessionAPI.add_overlay(expr, datasets=None, x=None, axis="Y1") -> dict` with `added: [{expression, dataset_key, axis}]` and `skipped: [{dataset_key, reason}]`.
+- `SessionAPI.add_overlay(expr, datasets=None, x=None, axis="Y1") -> dict`.
+  Headless: `added: [{expression, dataset_key, axis}]` and `skipped: [{dataset_key, reason}]`.
+  GUI: `{"status": "dispatched", "requested": [<dataset keys>]}` — application is
+  asynchronous, so no outcome keys are claimed.
 - `SessionAPI.remove/hide/show(..., dataset=None)`, where `dataset` is a key or a global index.
 - `SessionAPI.datasets()` entries include `idx`, `key`, `label`, `title`, `plotname`, `n_points`.
 
@@ -869,7 +872,7 @@ Expected: FAIL — no `add_overlay`; `remove` does not accept `dataset`.
 - [ ] **Step 3: Implement**
 
 - `datasets()`: add the fields above.
-- `add_overlay`: resolve the selection (`None` → current, `"all"` → all, otherwise keys/indices), resolve `x` (default `_resolve_x_var()`), and either emit `_on_mutation("add_overlay", expr=..., datasets=[keys], x=..., axis=...)` or, headless, evaluate per dataset and append `Trace(dataset_key=ds.key, metadata={"x_var": x})`. Collect skips with reasons.
+- `add_overlay`: resolve the selection (`None` → current, `"all"` → all, otherwise keys/indices), resolve `x` (default `_resolve_x_var()`), and either emit `_on_mutation("add_overlay", expr=..., datasets=[keys], x=..., axis=...)` and return `{"status": "dispatched", "requested": [keys]}`, or, headless, evaluate per dataset, append `Trace(dataset_key=ds.key, metadata={"x_var": x})`, and collect skips with reasons.
 - `remove/hide/show`: add `dataset=None`; resolve to a key; when more than one trace matches and no dataset is given, raise `ValueError` listing the matching keys. Match with `trace_identity`.
 - Update the `@api_command` wrappers and signatures: `add_overlay(expr, datasets=None, x=None, axis='Y1')`, `remove(trace_identifier, dataset=None)`, `show(expr, dataset=None)`, `hide(expr, dataset=None)`.
 - In `_on_session_mutation`, handle `add_overlay` by resolving keys to datasets and calling `_apply_overlay`; forward `dataset` on remove/hide/show.
