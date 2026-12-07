@@ -208,7 +208,7 @@ Needs Python ≥ 3.8, PyQt6, pyqtgraph, NumPy, SciPy, spicelib, eyediagram. Opti
 ```bash
 pqwave file.raw                 # open it            pqwave --debug file.raw
 pqwave --exec "load('a.raw')"   # run commands, exit pqwave --extract in.raw v(out) -qspice out.qraw
-pqwave --version                # 0.3.4             pqwave --test   # full suite, isolated
+pqwave --version                # 0.3.5             pqwave --test   # full suite, isolated
 ```
 
 Flags: `--version` `--test` `--debug` `--verbose` `--quiet` `--log-file FILE`

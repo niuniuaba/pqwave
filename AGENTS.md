@@ -10,7 +10,7 @@ simulation data from ngspice, LTspice, QSPICE and Xyce, plus mixed-signal
 FFT, power, Monte Carlo, worst-case) and an EDA bridge hub (KiCad, xschem, Lepton
 EDA, Qucs-S, QSPICE).
 
-Version: **0.3.4**, defined once in `pqwave/_version.py`. MIT licensed.
+Version: **0.3.5**, defined once in `pqwave/_version.py`. MIT licensed.
 Single author; `main` is the only branch.
 
 ## Environment

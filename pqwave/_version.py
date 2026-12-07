@@ -12,4 +12,4 @@ importing the ``pqwave`` package here would drag in PyQt6 at build time.
 Bumping a release: change the value below and nothing else.
 """
 
-__version__ = "0.3.4"
+__version__ = "0.3.5"
