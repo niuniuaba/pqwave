@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 
+from pqwave.models.state import ApplicationState
 from pqwave.tests.raw_fixtures import write_binary_raw, dc_plot
 from pqwave.ui.main_window import MainWindow
 
@@ -19,6 +20,17 @@ def test_moved_project_reconnects_traces(qapp, tmp_path):
     src.mkdir()
     raw = src / "a.raw"
     write_binary_raw(raw, [dc_plot("A", 4.5)])
+
+    # ApplicationState is a process-wide singleton. The suite's autouse reset
+    # clears datasets and traces but not source_files or panels, so without
+    # this, sources left by earlier test files would be written into this
+    # project by _save_project and then reloaded from here (their tmp dirs
+    # still exist), inflating the dataset count.
+    state = ApplicationState()
+    state.clear_datasets()
+    state.source_files.clear()
+    state.panels.clear()
+    state.panel_order.clear()
 
     w = MainWindow(str(raw))
     # MainWindow only schedules the initial load on a QTimer, so drive it here.
