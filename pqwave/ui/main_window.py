@@ -481,9 +481,10 @@ class MainWindow(QMainWindow):
             selected: list[Dataset] = []
             skipped: list = []
             for key in kwargs.get("datasets") or []:
-                ds = by_key.get(str(key))
+                key = str(key)
+                ds = by_key.get(key)
                 if ds is None:
-                    skipped.append((None, f"dataset {key!r} is not loaded"))
+                    skipped.append((key, f"dataset {key!r} is not loaded"))
                 else:
                     selected.append(ds)
             added, failed = self._apply_overlay(
@@ -500,8 +501,17 @@ class MainWindow(QMainWindow):
                     for t in added
                 ],
                 "skipped": [
-                    {"dataset_key": getattr(ds, "key", ""), "reason": reason}
-                    for ds, reason in skipped
+                    {
+                        # Unknown keys are stored as the requested key
+                        # string; datasets carry their own stable key.
+                        "dataset_key": (
+                            entry
+                            if isinstance(entry, str)
+                            else getattr(entry, "key", "")
+                        ),
+                        "reason": reason,
+                    }
+                    for entry, reason in skipped
                 ],
             }
 

@@ -1467,18 +1467,10 @@ class SessionAPI:
                 x=x_var,
                 axis=axis_enum.value,
             )
-            return {
-                "status": "dispatched",
-                "added": [
-                    {
-                        "expression": expr,
-                        "dataset_key": key,
-                        "axis": axis_enum.value,
-                    }
-                    for key in keys
-                ],
-                "skipped": [],
-            }
+            # The GUI applies the overlay asynchronously through the mutation
+            # signal; its outcome is not known here, so this is an
+            # acknowledgement only -- never a claim that the traces were added.
+            return {"status": "dispatched", "requested": keys}
 
         added: list[dict] = []
         skipped: list[dict] = []
@@ -2604,7 +2596,8 @@ def _cmd_add(session: SessionAPI, expr, axis: str = "Y1"):
 @api_command(
     "add_overlay",
     "add_overlay(expr, datasets=None, x=None, axis='Y1')",
-    "Add one expression once per selected dataset",
+    "Add one expression once per selected dataset; headless returns "
+    "added/skipped outcomes, GUI returns a dispatch acknowledgement",
 )
 def _cmd_add_overlay(
     session: SessionAPI,
