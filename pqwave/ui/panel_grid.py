@@ -149,14 +149,19 @@ class PanelGrid(QWidget):
         self._panels[new_panel.panel_id] = new_panel
         new_panel.panel_clicked.connect(self._on_panel_clicked)
 
-        # Propagate raw_file, vcd_file, and current_dataset from source panel
-        # so the new panel can evaluate expressions immediately.
+        # Propagate raw_file, vcd_file, and the active dataset from source
+        # panel so the new panel can evaluate expressions immediately.
         src_raw_file = panel.trace_manager.raw_file
         if src_raw_file is not None:
             new_panel.trace_manager.set_raw_file(src_raw_file)
-            new_panel.trace_manager.set_current_dataset(
-                panel.trace_manager.current_dataset
-            )
+            src_dataset = panel.trace_manager.active_dataset
+            if src_dataset is not None:
+                new_panel.trace_manager.set_active_dataset(src_dataset)
+            else:
+                # Legacy callers only track an index, not a Dataset object.
+                new_panel.trace_manager.set_current_dataset(
+                    panel.trace_manager.current_dataset
+                )
 
         src_vcd_file = panel.trace_manager.vcd_file
         if src_vcd_file is not None:

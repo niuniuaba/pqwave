@@ -19,7 +19,8 @@ from typing import Optional, List, Tuple, Union
 from pqwave.ui.trace_analysis_dialog import TraceAnalysisDialog
 
 from pqwave.models.state import ApplicationState
-from pqwave.models.trace import Trace, AxisAssignment
+from pqwave.models.trace import Trace, AxisAssignment, trace_identity
+from pqwave.models.dataset import Dataset
 from pqwave.models.expression import ExprEvaluator
 from pqwave.utils.colors import ColorManager
 from pqwave.utils.impedance_format import format_complex
@@ -184,6 +185,10 @@ class TraceManager(QtCore.QObject):
         self.raw_file = None
         self.vcd_file = None  # Optional VcdFile for mixed-signal overlay
         self.current_dataset = 0
+        # Dataset the user selected for evaluation.  When set it takes
+        # precedence over the raw_file + current_dataset pair; the latter
+        # remains the fallback for VCD-only and legacy callers.
+        self.active_dataset: Optional[Dataset] = None
 
         # Tier-3 tracking (large-trace performance mode notification)
         self._has_tier3_trace = False
@@ -234,6 +239,17 @@ class TraceManager(QtCore.QObject):
         """Set the current dataset index."""
         self.current_dataset = dataset_idx
 
+    def set_active_dataset(self, dataset: Dataset) -> None:
+        """Bind this manager to *dataset* for expression evaluation.
+
+        Also keeps the legacy ``raw_file`` + ``current_dataset`` pair in
+        sync so callers that still read those attributes see a consistent
+        view.
+        """
+        self.active_dataset = dataset
+        self.raw_file = dataset.raw_file
+        self.current_dataset = dataset.dataset_idx
+
     def set_log_modes(self, x_log: bool, y1_log: bool, y2_log: bool) -> None:
         """Update log mode flags."""
         self.x_log = x_log
@@ -245,7 +261,8 @@ class TraceManager(QtCore.QObject):
                   x_var_name: str,
                   y_axis: AxisAssignment = AxisAssignment.Y1,
                   custom_color: Optional[Tuple[int, int, int]] = None,
-                  error_out: Optional[list] = None) -> Optional[Trace]:
+                  error_out: Optional[list] = None,
+                  dataset: Optional[Dataset] = None) -> Optional[Trace]:
         """Add a trace for the given expression.
 
         Args:
@@ -254,6 +271,8 @@ class TraceManager(QtCore.QObject):
             y_axis: Which Y axis to plot on (Y1 or Y2)
             custom_color: Optional custom color as RGB tuple (0-255)
             error_out: Optional list to receive error messages if trace fails
+            dataset: Dataset to evaluate against; defaults to the active
+                dataset, then to the legacy raw_file + current_dataset pair
 
         Returns:
             Trace object if successful, None otherwise.
@@ -271,8 +290,10 @@ class TraceManager(QtCore.QObject):
                 error_out.append(error_msg)
             return None
 
-        # VCD-only mode: no raw file, only VCD signals available
-        if self.raw_file is None and self.vcd_file is not None:
+        ds = dataset or self.active_dataset
+
+        # VCD-only mode: no raw file and no dataset, only VCD signals available
+        if self.raw_file is None and ds is None and self.vcd_file is not None:
             try:
                 variables = self.split_expressions(expr)
             except Exception:
@@ -295,7 +316,7 @@ class TraceManager(QtCore.QObject):
                 error_out.append(f"VCD signal not found: {expr}")
             return None
 
-        if not self.raw_file:
+        if not self.raw_file and ds is None:
             error_msg = "No raw file opened"
             self.logger.warning(error_msg)
             if error_out is not None:
@@ -304,20 +325,41 @@ class TraceManager(QtCore.QObject):
 
         try:
             self.logger.debug(f"Adding trace for expression: {expr}")
-            var_names = self.raw_file.get_variable_names(self.current_dataset)
+            if ds is not None:
+                var_names = ds.get_variable_names()
+                n_points = ds.n_points
+            else:
+                var_names = self.raw_file.get_variable_names(self.current_dataset)
+                n_points = self.raw_file.get_num_points(self.current_dataset)
             self.logger.debug(f"Available variables: {var_names}")
-
-            n_points = self.raw_file.get_num_points(self.current_dataset)
             self.logger.debug(f"Number of points: {n_points}")
 
             # Split the expression into individual variables/expressions
             variables = self.split_expressions(expr)
             self.logger.debug(f"Split expressions: {variables}")
 
-            # Filter out variables that already exist (prevent duplicates)
-            existing = {v for v, _, _ in self.traces}
-            filtered = [v for v in variables if v not in existing]
-            skipped = [v for v in variables if v in existing]
+            # Filter out variables that already exist (prevent duplicates).
+            # Keyed traces are unique per (dataset, expression, axis); VCD
+            # traces have an empty key and keep the expression/axis rule.
+            candidate_key = ds.key if ds is not None else ""
+            existing_keyed = {
+                trace_identity(t)
+                for t in self.state_traces
+                if t.dataset_key
+            }
+            existing_legacy = {
+                (t.expression, t.y_axis.value)
+                for t in self.state_traces
+                if not t.dataset_key
+            }
+
+            def _is_duplicate(var: str) -> bool:
+                if (candidate_key, var, y_axis.value) in existing_keyed:
+                    return True
+                return (var, y_axis.value) in existing_legacy
+
+            filtered = [v for v in variables if not _is_duplicate(v)]
+            skipped = [v for v in variables if _is_duplicate(v)]
             if skipped:
                 self.logger.info(f"Skipping duplicate traces: {', '.join(skipped)}")
             variables = filtered
@@ -337,7 +379,10 @@ class TraceManager(QtCore.QObject):
             x_var = x_var_name
             self.logger.debug(f"X-axis variable: {x_var}")
 
-            x_data = self.raw_file.get_variable_data(x_var, self.current_dataset)
+            if ds is not None:
+                x_data = ds.get_variable_data(x_var)
+            else:
+                x_data = self.raw_file.get_variable_data(x_var, self.current_dataset)
             if x_data is not None:
                 if np.iscomplexobj(x_data) and np.all(x_data.imag == 0):
                     x_data = x_data.real
@@ -363,7 +408,10 @@ class TraceManager(QtCore.QObject):
                         else:
                             trace_x_data, y_data = vcd_to_uniform_grid(vcd_t, vcd_v)
                     else:
-                        evaluator = ExprEvaluator(self.raw_file, self.current_dataset)
+                        if ds is not None:
+                            evaluator = ExprEvaluator(ds.raw_file, ds.dataset_idx)
+                        else:
+                            evaluator = ExprEvaluator(self.raw_file, self.current_dataset)
                         self.logger.debug(f"Created evaluator for {var}")
 
                         y_data = evaluator.evaluate(var)
@@ -435,8 +483,15 @@ class TraceManager(QtCore.QObject):
                         y_axis=y_axis,
                         color=color,
                         line_width=2.0,
-                        dataset_idx=self.current_dataset
+                        dataset_idx=ds.dataset_idx if ds is not None
+                        else self.current_dataset
                     )
+
+                    if ds is not None and vcd_sig is None:
+                        # Analog traces belong to the selected dataset and
+                        # remember which variable supplied their X values.
+                        trace.dataset_key = ds.key
+                        trace.metadata['x_var'] = x_var_name
 
                     if vcd_sig is not None:
                         trace.trace_type = 'digital'
@@ -598,7 +653,8 @@ class TraceManager(QtCore.QObject):
                                 x_var_name: str,
                                 y_axis: AxisAssignment = AxisAssignment.Y1,
                                 custom_color: Optional[Tuple[int, int, int]] = None,
-                                error_out: Optional[list] = None) -> Optional[Trace]:
+                                error_out: Optional[list] = None,
+                                dataset: Optional[Dataset] = None) -> Optional[Trace]:
         """Add a trace for a single variable name.
 
         Convenience method for adding traces from combo box selections.
@@ -609,6 +665,7 @@ class TraceManager(QtCore.QObject):
             y_axis: Which Y axis to plot on (Y1 or Y2)
             custom_color: Optional custom color as RGB tuple (0-255)
             error_out: Optional list to receive error messages if trace fails
+            dataset: Dataset to evaluate against; defaults to the active dataset
 
         Returns:
             Trace object if successful, None otherwise.
@@ -616,7 +673,9 @@ class TraceManager(QtCore.QObject):
         # Quote the variable name to treat it as a literal
         self.logger.debug(f"add_trace_from_variable: variable_name={variable_name}, x_var_name={x_var_name}")
         quoted_var = f'"{variable_name}"'
-        return self.add_trace(quoted_var, x_var_name, y_axis, custom_color, error_out)
+        return self.add_trace(
+            quoted_var, x_var_name, y_axis, custom_color, error_out,
+            dataset=dataset)
 
     def refresh_legend(self) -> None:
         """Public method to refresh the legend display."""
