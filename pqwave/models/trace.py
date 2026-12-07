@@ -47,6 +47,8 @@ class Trace:
         line_width: Line width in pixels
         visible: Whether the trace is visible
         dataset_idx: Index of the source dataset (for multi-dataset support)
+        dataset_key: Stable identity of the source dataset
+            (``<source_id>#<plot>.<series>``); empty string for legacy data
         selected: Whether the trace is selected in the legend
         metadata: Additional metadata (e.g., variable names, units)
     """
@@ -59,6 +61,7 @@ class Trace:
     line_width: float = 2.0
     visible: bool = True
     dataset_idx: int = 0
+    dataset_key: str = ""
     selected: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -130,6 +133,7 @@ class Trace:
             'visible': self.visible,
             'selected': self.selected,
             'dataset_idx': self.dataset_idx,
+            'dataset_key': self.dataset_key,
             'metadata': safe_meta
         }
 
@@ -149,6 +153,7 @@ class Trace:
             'visible': self.visible,
             'selected': self.selected,
             'dataset_idx': self.dataset_idx,
+            'dataset_key': self.dataset_key,
             'metadata': safe_meta,
         }
 
@@ -165,6 +170,7 @@ class Trace:
             line_width=data['line_width'],
             visible=data['visible'],
             dataset_idx=data['dataset_idx'],
+            dataset_key=data.get('dataset_key', ""),
             selected=data.get('selected', False),
             metadata=data.get('metadata', {})
         )
@@ -184,9 +190,20 @@ class Trace:
             line_width=data['line_width'],
             visible=data['visible'],
             dataset_idx=data['dataset_idx'],
+            dataset_key=data.get('dataset_key', ""),
             selected=data.get('selected', False),
             metadata=data.get('metadata', {})
         )
 
     def __repr__(self) -> str:
         return f"Trace(name='{self.name}', expression='{self.expression}', points={self.n_points}, y_axis={self.y_axis.value})"
+
+
+def trace_identity(trace: Trace) -> Tuple[str, str, str]:
+    """Return the stable identity of a trace.
+
+    The identity is ``(dataset_key, expression, y_axis.value)``; the same
+    expression may be traced once per dataset, so ``dataset_key`` is required
+    to tell such traces apart.
+    """
+    return (trace.dataset_key, trace.expression, trace.y_axis.value)
