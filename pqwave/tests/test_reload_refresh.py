@@ -8,17 +8,9 @@ from pqwave.ui.plot_widget import PlotWidget
 from pqwave.tests.raw_fixtures import write_binary_raw
 
 
-def _tm(qapp, tmp_path):
-    """Two datasets, s1#0.0 and s1#0.1, split from one nested plot."""
-    state = ApplicationState()
-    state.register_panel("p")
-    state.active_panel_id = "p"
-    pw = PlotWidget()
-    legend = pg.LegendItem()
-    legend.setParentItem(pw.plotItem.vb)
-    tm = TraceManager(pw, legend, state, panel_id="p")
-    path = tmp_path / "multi.raw"
-    rows = [[float(k * 10), -0.1 * k * 10 * vg, vg]
+def _write_nested_raw(path, scale=1.0, source_id="s1"):
+    """One nested plot with two series; keys are <source_id>#0.0 and #0.1."""
+    rows = [[float(k * 10), scale * -0.1 * k * 10 * vg, vg]
             for vg in (4.5, 6.5) for k in range(3)]
     write_binary_raw(path, [{
         "title": "nested",
@@ -28,7 +20,19 @@ def _tm(qapp, tmp_path):
         ],
         "rows": rows,
     }])
-    rf = RawFile(str(path), source_id="s1")
+    return RawFile(str(path), source_id=source_id)
+
+
+def _tm(qapp, tmp_path):
+    """Two datasets, s1#0.0 and s1#0.1, split from one nested plot."""
+    state = ApplicationState()
+    state.register_panel("p")
+    state.active_panel_id = "p"
+    pw = PlotWidget()
+    legend = pg.LegendItem()
+    legend.setParentItem(pw.plotItem.vb)
+    tm = TraceManager(pw, legend, state, panel_id="p")
+    rf = _write_nested_raw(tmp_path / "multi.raw")
     state.add_dataset(Dataset(rf, 0))
     state.add_dataset(Dataset(rf, 1))
     return state, tm
@@ -37,10 +41,21 @@ def _tm(qapp, tmp_path):
 def test_refresh_updates_trace_data_after_upsert(qapp, tmp_path):
     state, tm = _tm(qapp, tmp_path)  # two datasets, s1#0.0 and s1#0.1
     t = tm.add_trace("i(vd)", "v-sweep", dataset=state.datasets[0])
-    new_y = np.full(3, -99.0)
-    state.datasets[0]._data[:, 1] = new_y  # mutate the dataset in place
+    old_y = state.datasets[0]._data[:, 1]  # view into the pre-upsert matrix
+    old_values = old_y.copy()
+    np.testing.assert_allclose(t.y_data, old_values)  # stale before refresh
+
+    # Reload the same source under the same keys with different Y values.
+    new_rf = _write_nested_raw(tmp_path / "reloaded.raw", scale=2.0)
+    new_ds = Dataset(new_rf, 0)
+    assert state.add_dataset(new_ds) == 0  # upsert replaces s1#0.0 in place
+    assert len(state.datasets) == 2
+
     tm.refresh_traces_for_keys({"s1#0.0"})
-    np.testing.assert_allclose(t.y_data, new_y)
+
+    np.testing.assert_allclose(t.y_data, new_ds.get_variable_data("i(vd)"))
+    assert not np.allclose(t.y_data, old_values)
+    assert not np.shares_memory(t.y_data, old_y)
 
 
 def test_refresh_drops_a_trace_whose_dataset_is_gone(qapp, tmp_path):
