@@ -10,6 +10,7 @@ application, including datasets, traces, axis configurations, and UI settings.
 
 from __future__ import annotations
 
+import os
 from typing import List, Optional, Dict, Any, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
@@ -32,11 +33,13 @@ class SourceFile:
     path: str  # absolute path
     relative_path: str = ""  # relative to project file
     file_type: str = ""  # "raw" or "vcd"
+    id: str = ""  # stable source id embedded in every dataset key
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "path": self.relative_path or self.path,
             "file_type": self.file_type,
+            "id": self.id,
         }
 
     @classmethod
@@ -44,13 +47,12 @@ class SourceFile:
         rel = data.get("path", "")
         abs_path = rel
         if base_dir and rel and not rel.startswith("/"):
-            import os
-
             abs_path = os.path.normpath(os.path.join(base_dir, rel))
         return cls(
             path=abs_path,
             relative_path=rel,
             file_type=data.get("file_type", ""),
+            id=data.get("id", ""),
         )
 
 
@@ -441,30 +443,97 @@ class ApplicationState:
         return None
 
     def add_dataset(self, dataset: Dataset) -> int:
-        """Add a dataset and return its index."""
+        """Add a dataset or replace the existing entry with the same key.
+
+        Datasets are identified by their stable ``key``; registering a key that
+        is already present (for example after reloading the same file) replaces
+        the entry in place instead of creating a duplicate.  Returns the
+        registry index of the dataset.
+        """
+        key = getattr(dataset, "key", "")
+        if key:
+            for idx, existing in enumerate(self.datasets):
+                if getattr(existing, "key", None) == key:
+                    self.datasets[idx] = dataset
+                    self._refresh_dataset_labels()
+                    return idx
         self.datasets.append(dataset)
+        self._refresh_dataset_labels()
         return len(self.datasets) - 1
 
+    def _refresh_dataset_labels(self) -> None:
+        """Recompute source and display labels for the whole registry.
+
+        A basename shared by datasets with different ``source_path`` values is
+        qualified with its parent directory.  Duplicate display labels get
+        `` (2)``, `` (3)`` suffixes in registry order.
+        """
+        labeled = [ds for ds in self.datasets if hasattr(ds, "source_path")]
+        paths = [ds.source_path for ds in labeled]
+        basenames = [
+            os.path.basename(path) if path else ds.source_label
+            for path, ds in zip(paths, labeled)
+        ]
+        counts: Dict[str, int] = {}
+        for base in basenames:
+            counts[base] = counts.get(base, 0) + 1
+
+        for ds, path, base in zip(labeled, paths, basenames):
+            if base and counts[base] > 1:
+                distinct = {p for p in paths if p and os.path.basename(p) == base}
+                if len(distinct) > 1:
+                    parent = os.path.basename(os.path.dirname(path))
+                    source_label = f"{parent}/{base}" if parent else base
+                else:
+                    source_label = base
+            else:
+                source_label = base
+            ds.source_label = source_label
+            series_label = getattr(ds, "series_label", "")
+            ds.label = (
+                f"{source_label} · {series_label}" if series_label else source_label
+            )
+
+        seen: Dict[str, int] = {}
+        for ds in labeled:
+            base = ds.label
+            seen[base] = seen.get(base, 0) + 1
+            if seen[base] > 1:
+                ds.label = f"{base} ({seen[base]})"
+
     def remove_dataset(self, dataset_idx: int) -> bool:
-        """Remove a dataset by index from all panels."""
-        if 0 <= dataset_idx < len(self.datasets):
-            for panel_state in self.panels.values():
-                panel_state.traces = [
-                    t for t in panel_state.traces if t.dataset_idx != dataset_idx
-                ]
-                for trace in panel_state.traces:
-                    if trace.dataset_idx > dataset_idx:
-                        trace.dataset_idx -= 1
-            self.datasets.pop(dataset_idx)
-            # Adjust current index: if it pointed above the removed dataset,
-            # decrement; if it pointed at the removed dataset (or beyond the
-            # new end), clamp to the new last index.
-            if self.current_dataset_idx > dataset_idx:
-                self.current_dataset_idx -= 1
-            elif self.current_dataset_idx >= len(self.datasets):
-                self.current_dataset_idx = max(0, len(self.datasets) - 1)
-            return True
-        return False
+        """Remove a dataset by registry index and unbind its traces.
+
+        Keyed traces are matched by ``dataset_key`` so two source files that
+        share a local ``dataset_idx`` are not confused.  Only legacy traces
+        with an empty key fall back to the old index rule.  ``dataset_idx`` is
+        local to one ``RawFile`` and is never renumbered.
+        """
+        if not (0 <= dataset_idx < len(self.datasets)):
+            return False
+        removed = self.datasets[dataset_idx]
+        removed_key = getattr(removed, "key", "")
+
+        for panel_state in self.panels.values():
+            kept: List[Trace] = []
+            for trace in panel_state.traces:
+                if trace.dataset_key and removed_key:
+                    if trace.dataset_key == removed_key:
+                        continue
+                elif trace.dataset_key == "" and trace.dataset_idx == dataset_idx:
+                    continue
+                kept.append(trace)
+            panel_state.traces = kept
+
+        self.datasets.pop(dataset_idx)
+        # Adjust current index: if it pointed above the removed dataset,
+        # decrement; if it pointed at the removed dataset (or beyond the
+        # new end), clamp to the new last index.
+        if self.current_dataset_idx > dataset_idx:
+            self.current_dataset_idx -= 1
+        elif self.current_dataset_idx >= len(self.datasets):
+            self.current_dataset_idx = max(0, len(self.datasets) - 1)
+        return True
 
     def set_current_dataset(self, dataset_idx: int) -> bool:
         """Set current dataset index."""
@@ -499,8 +568,26 @@ class ApplicationState:
         self.traces.clear()
 
     def get_traces_for_dataset(self, dataset_idx: int) -> List[Trace]:
-        """Get all traces for a specific dataset."""
-        return [t for t in self.traces if t.dataset_idx == dataset_idx]
+        """Get all traces bound to the dataset at a registry index.
+
+        Keyed datasets match traces by ``dataset_key``; legacy traces with an
+        empty key fall back to their stored index.
+        """
+        if not (0 <= dataset_idx < len(self.datasets)):
+            return []
+        key = getattr(self.datasets[dataset_idx], "key", "")
+        if key:
+            return [
+                t
+                for t in self.traces
+                if t.dataset_key == key
+                or (t.dataset_key == "" and t.dataset_idx == dataset_idx)
+            ]
+        return [
+            t
+            for t in self.traces
+            if t.dataset_key == "" and t.dataset_idx == dataset_idx
+        ]
 
     # Axis configuration
 
