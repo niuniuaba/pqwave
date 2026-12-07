@@ -185,11 +185,20 @@ class SessionAPI:
     # ---- File I/O ----
 
     def datasets(self) -> list:
-        """List all loaded datasets."""
+        """List all loaded datasets.
+
+        ``idx`` is the global registry index; ``key`` is the stable dataset
+        identity used to address one curve when the same expression exists
+        once per dataset.
+        """
         return [
             {
                 "idx": i,
-                "title": str(ds),
+                "key": getattr(ds, "key", ""),
+                "label": getattr(ds, "label", ""),
+                "title": getattr(ds, "title", ""),
+                "plotname": getattr(ds, "plotname", ""),
+                "n_points": getattr(ds, "n_points", 0),
             }
             for i, ds in enumerate(self._state.datasets)
         ]
@@ -1329,43 +1338,268 @@ class SessionAPI:
         self._state.add_trace(trace)
         return expr
 
-    def show(self, expr) -> str:
-        """Show a hidden trace (make it visible)."""
+    # ---- Overlay / dataset-aware addressing ----
+
+    def _resolve_dataset_key(self, dataset) -> str:
+        """Resolve a dataset reference (key string or global index) to its key."""
+        if isinstance(dataset, int) and not isinstance(dataset, bool):
+            if not (0 <= dataset < len(self._state.datasets)):
+                raise ValueError(f"Dataset index {dataset} out of range")
+            return getattr(self._state.datasets[dataset], "key", "")
+        return str(dataset)
+
+    def _resolve_overlay_datasets(self, datasets) -> list:
+        """Resolve an overlay selection to Dataset objects.
+
+        ``None`` selects the current dataset, ``"all"`` every registered
+        dataset, and a list (or a single value) selects global indices or
+        stable dataset keys.  An unknown reference raises ``ValueError``
+        rather than silently producing an empty overlay.
+        """
+        if datasets is None:
+            ds = self._state.current_dataset
+            if ds is None:
+                raise ValueError("No dataset loaded")
+            return [ds]
+        if datasets == "all":
+            if not self._state.datasets:
+                raise ValueError("No datasets loaded")
+            return list(self._state.datasets)
+
+        refs = datasets if isinstance(datasets, (list, tuple)) else [datasets]
+        selected: list = []
+        seen: set[int] = set()
+        for ref in refs:
+            if isinstance(ref, int) and not isinstance(ref, bool):
+                if not (0 <= ref < len(self._state.datasets)):
+                    raise ValueError(f"Dataset index {ref} out of range")
+                ds = self._state.datasets[ref]
+            else:
+                key = str(ref)
+                ds = next(
+                    (
+                        candidate
+                        for candidate in self._state.datasets
+                        if getattr(candidate, "key", "") == key
+                    ),
+                    None,
+                )
+                if ds is None:
+                    raise ValueError(f"Unknown dataset: {key!r}")
+            if id(ds) not in seen:
+                seen.add(id(ds))
+                selected.append(ds)
+        return selected
+
+    def _matching_traces(self, identifier) -> list[tuple[int, Any]]:
+        """Return ``(index, trace)`` pairs whose name/expression matches."""
+        return [
+            (i, t)
+            for i, t in enumerate(self._state.traces)
+            if t.name == identifier or t.expression == identifier
+        ]
+
+    @staticmethod
+    def _reject_ambiguous(identifier, matches: list) -> None:
+        """Raise when a bare identifier addresses more than one keyed trace."""
+        from pqwave.models.trace import trace_identity
+
+        keyed = [t for _, t in matches if trace_identity(t)[0]]
+        if len(matches) > 1 and keyed:
+            keys = [trace_identity(t)[0] for t in keyed]
+            raise ValueError(
+                f"Ambiguous trace {identifier!r}: it matches traces from "
+                f"multiple datasets ({', '.join(keys)}); "
+                f"pass dataset=<key> to choose one"
+            )
+
+    def _resolve_trace_matches(self, identifier, dataset) -> tuple[list, str | None]:
+        """Resolve the traces addressed by *identifier* and an optional dataset.
+
+        Returns the matching ``(index, trace)`` pairs and the resolved dataset
+        key (``None`` when no dataset was given).  Raises ``ValueError`` for an
+        unknown dataset reference or an ambiguous bare identifier.
+        """
+        from pqwave.models.trace import trace_identity
+
+        matches = self._matching_traces(identifier)
+        if dataset is None:
+            self._reject_ambiguous(identifier, matches)
+            return matches, None
+
+        key = self._resolve_dataset_key(dataset)
+        matches = [(i, t) for i, t in matches if trace_identity(t)[0] == key]
+        if not matches:
+            raise ValueError(
+                f"Trace not found: {identifier!r} in dataset {key!r}"
+            )
+        return matches, key
+
+    def add_overlay(
+        self,
+        expr: str,
+        datasets=None,
+        x: str | None = None,
+        axis: str = "Y1",
+    ) -> dict:
+        """Add *expr* once per dataset in the selection.
+
+        ``datasets``: ``None`` selects the current dataset, ``"all"`` every
+        registered dataset, otherwise global indices or stable dataset keys.
+
+        In GUI mode the request is forwarded through the mutation callback.
+        In headless mode each dataset is evaluated separately, and a dataset
+        that lacks the X variable or cannot evaluate the expression is
+        reported in ``skipped`` with a reason.
+        """
+        from pqwave.models.trace import Trace, AxisAssignment
+
+        selected = self._resolve_overlay_datasets(datasets)
+        x_var = x if x is not None else self._resolve_x_var()
+        axis_enum = AxisAssignment.Y1 if axis.upper() == "Y1" else AxisAssignment.Y2
+
         if self._on_mutation:
-            self._on_mutation("show_trace", expr=expr)
+            keys = [getattr(ds, "key", "") for ds in selected]
+            self._on_mutation(
+                "add_overlay",
+                expr=expr,
+                datasets=keys,
+                x=x_var,
+                axis=axis_enum.value,
+            )
+            return {
+                "status": "dispatched",
+                "added": [
+                    {
+                        "expression": expr,
+                        "dataset_key": key,
+                        "axis": axis_enum.value,
+                    }
+                    for key in keys
+                ],
+                "skipped": [],
+            }
+
+        added: list[dict] = []
+        skipped: list[dict] = []
+        for ds in selected:
+            key = getattr(ds, "key", "")
+            x_data = ds.get_variable_data(x_var)
+            if x_data is None:
+                skipped.append(
+                    {
+                        "dataset_key": key,
+                        "reason": f"X variable {x_var!r} not found",
+                    }
+                )
+                continue
+            if np.iscomplexobj(x_data) and np.all(x_data.imag == 0):
+                x_data = x_data.real
+            try:
+                from pqwave.models.expression import ExprEvaluator
+
+                y_data = ExprEvaluator(ds.raw_file, ds.dataset_idx).evaluate(expr)
+            except Exception as exc:
+                skipped.append({"dataset_key": key, "reason": str(exc)})
+                continue
+            if len(x_data) != len(y_data):
+                skipped.append(
+                    {
+                        "dataset_key": key,
+                        "reason": (
+                            f"X/Y length mismatch ({len(x_data)} != {len(y_data)})"
+                        ),
+                    }
+                )
+                continue
+
+            dataset_idx = next(
+                (i for i, d in enumerate(self._state.datasets) if d is ds), 0
+            )
+            trace = Trace(
+                name=expr,
+                expression=expr,
+                x_data=x_data,
+                y_data=y_data,
+                y_axis=axis_enum,
+                dataset_idx=dataset_idx,
+                dataset_key=key,
+                metadata={"x_var": x_var},
+            )
+            self._state.add_trace(trace)
+            added.append(
+                {
+                    "expression": expr,
+                    "dataset_key": key,
+                    "axis": axis_enum.value,
+                }
+            )
+
+        return {"added": added, "skipped": skipped}
+
+    def show(self, expr, dataset=None) -> str:
+        """Show a hidden trace (make it visible).
+
+        ``dataset`` (key or global index) selects one curve when the same
+        expression is traced once per dataset.
+        """
+        matches, key = self._resolve_trace_matches(expr, dataset)
+        if self._on_mutation:
+            self._on_mutation("show_trace", expr=expr, dataset=key)
             return f"Showing trace: {expr}"
-        for t in self._state.traces:
-            if t.name == expr or t.expression == expr:
-                t.visible = True
-                return f"Showing trace: {expr}"
-        raise ValueError(f"Trace not found: {expr!r}")
+        if not matches:
+            raise ValueError(f"Trace not found: {expr!r}")
+        self._state.traces[matches[0][0]].visible = True
+        return f"Showing trace: {expr}"
 
-    def remove(self, trace_identifier) -> str:
-        """Remove a trace by name or index."""
-        if self._on_mutation:
-            self._on_mutation("remove", expr=trace_identifier)
-            return f"Removed trace: {trace_identifier}"
+    def remove(self, trace_identifier, dataset=None) -> str:
+        """Remove a trace by name or index.
 
-        if isinstance(trace_identifier, int):
+        ``dataset`` (key or global index) selects one curve when the same
+        expression is traced once per dataset.
+        """
+        if (
+            isinstance(trace_identifier, int)
+            and not isinstance(trace_identifier, bool)
+            and dataset is not None
+        ):
+            raise ValueError(
+                "dataset cannot be combined with a trace index; "
+                "pass a trace name/expression instead"
+            )
+        if isinstance(trace_identifier, int) and not isinstance(
+            trace_identifier, bool
+        ):
+            if self._on_mutation:
+                self._on_mutation("remove", expr=trace_identifier)
+                return f"Removed trace at index {trace_identifier}"
             if self._state.remove_trace(trace_identifier):
                 return f"Removed trace at index {trace_identifier}"
-        else:
-            for i, t in enumerate(self._state.traces):
-                if t.name == trace_identifier or t.expression == trace_identifier:
-                    self._state.remove_trace(i)
-                    return f"Removed trace: {trace_identifier}"
-        raise ValueError(f"Trace not found: {trace_identifier!r}")
+            raise ValueError(f"Trace not found: {trace_identifier!r}")
 
-    def hide(self, expr) -> str:
-        """Hide a trace (make it invisible)."""
+        matches, key = self._resolve_trace_matches(trace_identifier, dataset)
         if self._on_mutation:
-            self._on_mutation("hide_trace", expr=expr)
+            self._on_mutation("remove", expr=trace_identifier, dataset=key)
+            return f"Removed trace: {trace_identifier}"
+        if not matches:
+            raise ValueError(f"Trace not found: {trace_identifier!r}")
+        self._state.remove_trace(matches[0][0])
+        return f"Removed trace: {trace_identifier}"
+
+    def hide(self, expr, dataset=None) -> str:
+        """Hide a trace (make it invisible).
+
+        ``dataset`` (key or global index) selects one curve when the same
+        expression is traced once per dataset.
+        """
+        matches, key = self._resolve_trace_matches(expr, dataset)
+        if self._on_mutation:
+            self._on_mutation("hide_trace", expr=expr, dataset=key)
             return f"Hiding trace: {expr}"
-        for t in self._state.traces:
-            if t.name == expr or t.expression == expr:
-                t.visible = False
-                return f"Hiding trace: {expr}"
-        raise ValueError(f"Trace not found: {expr!r}")
+        if not matches:
+            raise ValueError(f"Trace not found: {expr!r}")
+        self._state.traces[matches[0][0]].visible = False
+        return f"Hiding trace: {expr}"
 
     def remove_all(self) -> str:
         """Remove all traces from the active panel."""
@@ -2367,9 +2601,26 @@ def _cmd_add(session: SessionAPI, expr, axis: str = "Y1"):
     return session.add(expr, axis)
 
 
-@api_command("show", "show(expr)", "Show a hidden trace (make it visible)")
-def _cmd_show(session: SessionAPI, expr):
-    return session.show(expr)
+@api_command(
+    "add_overlay",
+    "add_overlay(expr, datasets=None, x=None, axis='Y1')",
+    "Add one expression once per selected dataset",
+)
+def _cmd_add_overlay(
+    session: SessionAPI,
+    expr,
+    datasets=None,
+    x: str | None = None,
+    axis: str = "Y1",
+):
+    return session.add_overlay(expr, datasets=datasets, x=x, axis=axis)
+
+
+@api_command(
+    "show", "show(expr, dataset=None)", "Show a hidden trace (make it visible)"
+)
+def _cmd_show(session: SessionAPI, expr, dataset=None):
+    return session.show(expr, dataset=dataset)
 
 
 @api_command("add_all", "add_all()", "Add all available signals to the active panel")
@@ -2382,9 +2633,13 @@ def _cmd_show_all(session: SessionAPI):
     return session.show_all()
 
 
-@api_command("remove", "remove(trace_identifier)", "Remove a trace by name or index")
-def _cmd_remove(session: SessionAPI, trace_identifier):
-    return session.remove(trace_identifier)
+@api_command(
+    "remove",
+    "remove(trace_identifier, dataset=None)",
+    "Remove a trace by name or index",
+)
+def _cmd_remove(session: SessionAPI, trace_identifier, dataset=None):
+    return session.remove(trace_identifier, dataset=dataset)
 
 
 @api_command("remove_all", "remove_all()", "Remove all traces from the active panel")
@@ -2392,9 +2647,11 @@ def _cmd_remove_all(session: SessionAPI):
     return session.remove_all()
 
 
-@api_command("hide", "hide(expr)", "Hide a trace (make it invisible)")
-def _cmd_hide(session: SessionAPI, expr):
-    return session.hide(expr)
+@api_command(
+    "hide", "hide(expr, dataset=None)", "Hide a trace (make it invisible)"
+)
+def _cmd_hide(session: SessionAPI, expr, dataset=None):
+    return session.hide(expr, dataset=dataset)
 
 
 @api_command("hide_all", "hide_all()", "Make all traces invisible")

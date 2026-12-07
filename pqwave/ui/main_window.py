@@ -410,6 +410,35 @@ class MainWindow(QMainWindow):
         """Slot connected to _mutation_signal, always runs on the main thread."""
         self._on_session_mutation(action, **kwargs)
 
+    def _set_trace_visible_keyed(
+        self, expr: str, visible: bool, dataset_key: str | None
+    ) -> None:
+        """Set visibility of one curve, optionally narrowed to a dataset.
+
+        ``TraceManager.set_trace_visible`` matches the first name/expression
+        hit; when the same expression is plotted once per dataset the caller
+        supplies the dataset key so the right curve is toggled.
+        """
+        tm = self.trace_manager
+        if tm is None:
+            return
+        if not dataset_key:
+            tm.set_trace_visible(expr, visible)
+            return
+        for i, trace in enumerate(tm.state_traces):
+            if trace.dataset_key != dataset_key:
+                continue
+            if trace.name != expr and trace.expression != expr:
+                continue
+            trace.visible = visible
+            if i < len(tm.traces):
+                tm.traces[i][1].setVisible(visible)
+                bot = trace.metadata.get("_bus_bot_item")
+                if bot is not None:
+                    bot.setVisible(visible)
+            tm.refresh_legend()
+            return
+
     def _on_session_mutation(self, action: str, **kwargs):
         """Sync SessionAPI mutations to the GUI."""
         tm = self.trace_manager
@@ -438,10 +467,51 @@ class MainWindow(QMainWindow):
                     msg += f"\nDid you mean: {suggestion}?"
                 self.chat_panel.append_output(msg)
 
+        elif action == "add_overlay":
+            if tm is None:
+                return
+            expr = str(kwargs.get("expr", ""))
+            axis = str(kwargs.get("axis", "Y1"))
+            x_var = str(
+                kwargs.get("x") or self.state.current_x_var or "time"
+            )
+            by_key = {
+                getattr(ds, "key", ""): ds for ds in self.state.datasets
+            }
+            selected: list[Dataset] = []
+            skipped: list = []
+            for key in kwargs.get("datasets") or []:
+                ds = by_key.get(str(key))
+                if ds is None:
+                    skipped.append((None, f"dataset {key!r} is not loaded"))
+                else:
+                    selected.append(ds)
+            added, failed = self._apply_overlay(
+                expr, x_var, axis, selected
+            )
+            skipped.extend(failed)
+            return {
+                "added": [
+                    {
+                        "expression": t.expression,
+                        "dataset_key": t.dataset_key,
+                        "axis": t.y_axis.value,
+                    }
+                    for t in added
+                ],
+                "skipped": [
+                    {"dataset_key": getattr(ds, "key", ""), "reason": reason}
+                    for ds, reason in skipped
+                ],
+            }
+
         elif action == "remove":
             if tm is None:
                 return
-            tm.remove_trace_by_variable_name(str(kwargs.get("expr", "")))
+            tm.remove_trace_by_variable_name(
+                str(kwargs.get("expr", "")),
+                dataset_key=kwargs.get("dataset"),
+            )
 
         elif action == "remove_all":
             if tm is None:
@@ -452,13 +522,13 @@ class MainWindow(QMainWindow):
             if tm is None:
                 return
             expr = str(kwargs.get("expr", ""))
-            tm.set_trace_visible(expr, True)
+            self._set_trace_visible_keyed(expr, True, kwargs.get("dataset"))
 
         elif action == "hide_trace":
             if tm is None:
                 return
             expr = str(kwargs.get("expr", ""))
-            tm.set_trace_visible(expr, False)
+            self._set_trace_visible_keyed(expr, False, kwargs.get("dataset"))
 
         elif action == "show_all_traces":
             if tm is None:
