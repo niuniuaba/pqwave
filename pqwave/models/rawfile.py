@@ -7,8 +7,10 @@ RawFile - SPICE raw file parsing using spicelib
 
 import os
 import tempfile
+import uuid
 import numpy as np
 from pqwave.logging_config import get_logger
+from pqwave.models.series_split import SeriesSlice, split_plot_into_series
 
 try:
     from spicelib import RawRead
@@ -192,6 +194,43 @@ def _parse_header_variables(raw_bytes: bytes):
     return variables, is_ac_or_complex
 
 
+def _infer_variable_type(name: str) -> str:
+    """Infer a variable type from its name (same rules as the header parser)."""
+    name_lower = name.lower()
+    if name_lower.startswith('v('):
+        return 'voltage'
+    if name_lower.startswith('i('):
+        return 'current'
+    if name == 'time':
+        return 'time'
+    if name_lower in ('freq', 'frequency', 'hz'):
+        return 'frequency'
+    return 'unknown'
+
+
+def _fallback_plot_variables(plot, first_plot_variables):
+    """Variable metadata for a plot whose header bytes cannot be read.
+
+    Names come from spicelib's own trace list; the first plot's corrected
+    names supply a type by position when this plot has the same column count.
+    The AC flag is taken from this plot's raw properties.
+    """
+    trace_names = plot.get_trace_names()
+    variables = []
+    for i, name in enumerate(trace_names):
+        if i < len(first_plot_variables):
+            var_type = first_plot_variables[i]['type']
+        else:
+            var_type = _infer_variable_type(name)
+        variables.append({'index': i, 'name': name, 'type': var_type})
+
+    raw_props = plot.get_raw_properties()
+    is_ac_or_complex = is_ac_plot(
+        raw_props.get('Plotname', ''), raw_props.get('Flags', '')
+    )
+    return variables, is_ac_or_complex
+
+
 def _is_utf16le(filepath: str) -> bool:
     """Detect UTF-16 LE encoding via BOM or zero-byte pattern.
 
@@ -365,13 +404,14 @@ def detect_naming_pattern(trace_names: list) -> dict:
 
 class RawFile:
     """Parse NGSPICE raw files using spicelib"""
-    def __init__(self, filename):
+    def __init__(self, filename, source_id=None):
         self.filename = filename
+        self.source_id = source_id or uuid.uuid4().hex
         self.datasets = []
         self.raw_data = None
         self.detected_format = None
         self._tmp_file = None  # Temp file path for preprocessed encoding
-        self._mmap_path = None  # Temp file path for np.memmap backing store
+        self._mmap_paths = []  # Temp file paths for np.memmap backing stores
         self._name_map = {}    # correct_name -> spicelib_name mapping
         self._data_cache = {}  # (dataset_idx, var_name) -> numpy view
         self._step_count = 0
@@ -390,8 +430,12 @@ class RawFile:
             _os = os
             if _os is None:
                 return
-            for attr in ('_tmp_file', '_mmap_path'):
-                path = getattr(self, attr, None)
+            paths = []
+            tmp_file = getattr(self, '_tmp_file', None)
+            if tmp_file:
+                paths.append(tmp_file)
+            paths.extend(getattr(self, '_mmap_paths', None) or [])
+            for path in paths:
                 if path and _os.path.exists(path):
                     try:
                         _os.unlink(path)
@@ -568,8 +612,10 @@ class RawFile:
         # (spicelib's character-by-character header reading breaks multi-byte UTF-8)
         raw_bytes = self._read_header_bytes()
 
-        # Parse variable names directly from bytes (correct UTF-8 decoding)
-        correct_variables, is_ac_or_complex = _parse_header_variables(raw_bytes)
+        # Parse the first plot's variable names directly from bytes (correct
+        # UTF-8 decoding).  It doubles as the fallback metadata for later plots
+        # when spicelib's private header offsets are unavailable.
+        correct_variables, _ = _parse_header_variables(raw_bytes)
 
         # Preprocess file for encoding (fix QSPICE special characters)
         # This is needed for spicelib to read the binary data
@@ -591,32 +637,81 @@ class RawFile:
 
         self.detected_format = self.raw_data.dialect
 
-        raw_props = self.raw_data.get_raw_properties()
+        plots = self.raw_data._plots
+        first_trace_names = plots[0].get_trace_names() if plots else []
 
-        trace_names = self.raw_data.get_trace_names()
+        # Keep the first plot's name map for get_step_trace_data().
+        correct_to_spicelib = {}
+        for i, correct_var in enumerate(correct_variables):
+            if i < len(first_trace_names):
+                correct_to_spicelib[correct_var['name']] = first_trace_names[i]
+        self._name_map = correct_to_spicelib
 
+        for plot_index, plot in enumerate(plots):
+            self.datasets.extend(
+                self._parse_plot(plot, plot_index, load_path, correct_variables)
+            )
+
+        self._extract_spicelib_step_info()
+
+        self.raw_data = None
+        logger.info(
+            "Released spicelib raw_data; data retained in memmap/column_stack"
+        )
+
+    def _parse_plot_header_bytes(self, load_path, plot):
+        """Parse one plot's own variable names from its header bytes.
+
+        spicelib records where each plot's header starts (``_fpos_header``) and
+        where its data begins (``_fpos_data``).  Reading that byte range from
+        the (possibly preprocessed) load path gives the plot's own variables,
+        whose names can differ between plots.
+
+        Returns ``([], False)`` when the private offsets are unavailable or the
+        slice yields no variables; the caller then falls back to spicelib's
+        trace names.
+        """
+        fpos_header = getattr(plot, '_fpos_header', None)
+        fpos_data = getattr(plot, '_fpos_data', None)
+        if fpos_header is None or fpos_data is None or fpos_data <= fpos_header:
+            return [], False
+        try:
+            with open(load_path, 'rb') as f:
+                f.seek(fpos_header)
+                header_bytes = f.read(fpos_data - fpos_header)
+        except OSError:
+            return [], False
+
+        if _is_utf16le(load_path):
+            try:
+                header_bytes = header_bytes.decode('utf-16-le').encode('utf-8')
+            except UnicodeDecodeError:
+                return [], False
+
+        return _parse_header_variables(header_bytes)
+
+    def _parse_plot(self, plot, plot_index, load_path, first_plot_variables):
+        """Turn one spicelib plot into the dataset dicts its series define."""
+        raw_props = plot.get_raw_properties()
+        correct_variables, is_ac_or_complex = self._parse_plot_header_bytes(
+            load_path, plot
+        )
+        if not correct_variables:
+            correct_variables, is_ac_or_complex = _fallback_plot_variables(
+                plot, first_plot_variables
+            )
+
+        trace_names = plot.get_trace_names()
         correct_to_spicelib = {}
         for i, correct_var in enumerate(correct_variables):
             if i < len(trace_names):
                 correct_to_spicelib[correct_var['name']] = trace_names[i]
-
-        self._name_map = correct_to_spicelib
-
-        variables = []
-        for i, correct_var in enumerate(correct_variables):
-            var = {
-                'index': correct_var['index'],
-                'name': correct_var['name'],
-                'type': correct_var['type']
-            }
-            variables.append(var)
 
         all_spicelib_names = [
             correct_to_spicelib.get(cv['name'], cv['name'])
             for cv in correct_variables
         ]
 
-        plot = self.raw_data._plots[0]
         if (hasattr(plot, '_steps') and isinstance(plot._steps, list)
                 and len(plot._steps) == 0):
             plot._steps = None
@@ -632,7 +727,7 @@ class RawFile:
             name = correct_var['name']
             sp_name = correct_to_spicelib.get(name, name)
             try:
-                trace = self.raw_data.get_trace(sp_name)
+                trace = plot.get_trace(sp_name)
                 if trace is not None:
                     try:
                         if hasattr(trace, 'get_wave'):
@@ -681,7 +776,7 @@ class RawFile:
                         data[:, i] = arr
                         del arr
                     data_list.clear()
-                    self._mmap_path = mmap_path
+                    self._mmap_paths.append(mmap_path)
                 except Exception:
                     os.unlink(mmap_path)
                     raise
@@ -694,23 +789,39 @@ class RawFile:
         else:
             data = np.array([])
 
-        dataset = {
-            'title': raw_props.get('Title', ''),
-            'date': raw_props.get('Date', ''),
-            'plotname': raw_props.get('Plotname', ''),
-            'flags': raw_props.get('Flags', ''),
-            'variables': valid_variables,
-            'data': data,
-            '_is_ac_or_complex': is_ac_or_complex,
-        }
-        self.datasets.append(dataset)
+        plotname = raw_props.get('Plotname', '')
+        n_rows = data.shape[0] if data.ndim == 2 else 0
+        if valid_variables and n_rows > 0:
+            series = split_plot_into_series(plotname, valid_variables, data)
+        else:
+            series = [SeriesSlice(0, n_rows, "")]
 
-        self._extract_spicelib_step_info()
-
-        self.raw_data = None
-        logger.info(
-            "Released spicelib raw_data; data retained in memmap/column_stack"
-        )
+        source_label = os.path.basename(self.filename)
+        source_path = os.path.abspath(self.filename)
+        datasets = []
+        for series_index, slice_ in enumerate(series):
+            series_label = slice_.label
+            label = (
+                f"{source_label} · {series_label}"
+                if series_label else source_label
+            )
+            datasets.append({
+                'title': raw_props.get('Title', ''),
+                'date': raw_props.get('Date', ''),
+                'plotname': plotname,
+                'flags': raw_props.get('Flags', ''),
+                'variables': valid_variables,
+                'data': data[slice_.start:slice_.stop],
+                '_is_ac_or_complex': is_ac_or_complex,
+                'key': f"{self.source_id}#{plot_index}.{series_index}",
+                'source_plot_index': plot_index,
+                'series_index': series_index,
+                'series_label': series_label,
+                'source_label': source_label,
+                'source_path': source_path,
+                'label': label,
+            })
+        return datasets
 
     def get_variable_names(self, dataset_idx=0):
         """Get variable names for a dataset"""
