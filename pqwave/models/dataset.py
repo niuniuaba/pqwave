@@ -135,6 +135,15 @@ class Dataset:
         self.flags = dataset_dict.get("flags", "")
         self._data = dataset_dict.get("data")
 
+        # Provenance: which source file and which curve of which plot this holds.
+        self.key = dataset_dict.get("key", "")
+        self.source_plot_index = dataset_dict.get("source_plot_index", 0)
+        self.series_index = dataset_dict.get("series_index", 0)
+        self.series_label = dataset_dict.get("series_label", "")
+        self.source_label = dataset_dict.get("source_label", "")
+        self.source_path = dataset_dict.get("source_path", "")
+        self.label = dataset_dict.get("label") or self.source_label
+
         # Create Variable objects
         self.variables: List[Variable] = []
         var_dicts = dataset_dict.get("variables", [])
