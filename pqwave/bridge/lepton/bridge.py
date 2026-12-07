@@ -182,6 +182,63 @@ class LeptonBridge(SchematicBridge):
     # ---- Netlist adaptation ----
 
     @staticmethod
+    def _rewrite_relative_writes(netlist: str, raw_path: str) -> str:
+        """Point relative ``write`` file arguments at *raw_path*.
+
+        ngspice resolves a relative ``write`` target against its working
+        directory.  ``simulate()`` runs from the schematic directory so
+        ``.INCLUDE ./Simulation.cmd`` resolves, which means a script like
+        ``write out.raw`` would land next to the schematic while pqwave
+        looks in ``simulation/``.
+        """
+        escaped = raw_path.replace("'", "")
+        out = []
+        for raw_line in netlist.splitlines(keepends=True):
+            line = raw_line.rstrip("\r\n")
+            ending = raw_line[len(line):]
+            stripped = line.lstrip()
+            indent = line[: len(line) - len(stripped)]
+            parts = stripped.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "write":
+                rest = parts[1]
+                arg = rest.lstrip()
+                target = None
+                tail = ""
+                if arg and arg[0] in "'\"":
+                    close = arg.find(arg[0], 1)
+                    if close > 0:  # keep quoted paths with spaces intact
+                        target = arg[: close + 1]
+                        tail = arg[close + 1:]
+                elif arg:
+                    fields = arg.split(None, 1)
+                    target = fields[0]
+                    tail = f" {fields[1]}" if len(fields) > 1 else ""
+                if target:
+                    unquoted = target[1:-1] if target[0] in "'\"" else target
+                    if unquoted and not unquoted.startswith(("/", "$")):
+                        out.append(f"{indent}write '{escaped}'{tail}{ending}")
+                        continue
+            out.append(raw_line)
+        return "".join(out)
+
+    @staticmethod
+    def _cleanup_index(netlist: str, endc: int) -> int:
+        """Offset of the first ``destroy``/``reset``/``exit`` line before ENDC.
+
+        A write inserted after ``exit`` is dead code, and after ``destroy``/
+        ``reset`` there may be no current plot left to write.
+        """
+        offset = 0
+        for line in netlist.splitlines(keepends=True):
+            if offset >= endc:
+                break
+            token = line.lstrip().split(None, 1)
+            if token and token[0].lower() in ("destroy", "reset", "exit"):
+                return offset
+            offset += len(line)
+        return endc
+
+    @staticmethod
     def _inject_raw_write(netlist: str, raw_path: str) -> str:
         """Make ngspice batch mode write *raw_path*.
 
@@ -190,11 +247,13 @@ class LeptonBridge(SchematicBridge):
         mode ignores ``plot`` and does not populate the ``-r`` file for
         control-block analyses, so the raw would never be written.
 
-        A control block containing ``write "<raw>" all`` runs after the
-        analyses and writes the current plot.  When the netlist has its own
-        inline control block the write is inserted before its final
-        ``.endc``; otherwise a separate block is added before ``.end``
-        (this covers analyses hidden in an included file).
+        When the inline block already contains a ``write``, only its
+        relative output paths are redirected (adding a second write would
+        be dead code after ``exit``).  Otherwise a ``write`` of the current
+        plot is inserted before the block's cleanup (``destroy``/``reset``/
+        ``exit``) or its final ``.endc``; with no inline block a separate
+        block is added before ``.end`` (covering analyses in an included
+        file).
         """
         # ngspice strips single quotes but treats double quotes literally in
         # ``write``, so single-quote the filename (handles spaces).
@@ -205,7 +264,14 @@ class LeptonBridge(SchematicBridge):
         lowered = netlist.lower()
         endc = lowered.rfind(".endc")
         if ".control" in lowered and endc >= 0:
-            return netlist[:endc] + command + netlist[endc:]
+            has_write = any(
+                (line.lstrip().split(None, 1) or [""])[0].lower() == "write"
+                for line in netlist.splitlines()
+            )
+            if has_write:
+                return LeptonBridge._rewrite_relative_writes(netlist, raw_path)
+            pos = LeptonBridge._cleanup_index(netlist, endc)
+            return netlist[:pos] + command + netlist[pos:]
         block = f"\n.control\n{command}.endc\n"
         # Insert before the final ``.end`` line (not a subcircuit's ``.ends``).
         lines = netlist.splitlines(keepends=True)

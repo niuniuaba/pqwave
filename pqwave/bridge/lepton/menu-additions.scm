@@ -1,7 +1,7 @@
 ;; pqwave menu additions for lepton-schematic.
 ;; Load via user gschemrc: add (load "/path/to/menu-additions.scm") to
 ;;   ~/.config/lepton-eda/gschemrc
-;; VERSION: 11
+;; VERSION: 12
 
 (use-modules (srfi srfi-1) (srfi srfi-13) (ice-9 textual-ports)
              (lepton page) (lepton log)
@@ -96,33 +96,146 @@
       (if (string=? tail "") "(no output)" tail))
     "\n\nFull log: " log)))
 
+;; ---- control-block line helpers ----
+
+(define (pqwave-skip-ws s i)
+  (let ((n (string-length s)))
+    (let loop ((i i))
+      (if (and (< i n) (char-whitespace? (string-ref s i)))
+          (loop (+ i 1))
+          i))))
+
+(define (pqwave-token-end s i)
+  (let ((n (string-length s)))
+    (let loop ((i i))
+      (if (and (< i n) (not (char-whitespace? (string-ref s i))))
+          (loop (+ i 1))
+          i))))
+
+(define (pqwave-line-token line)
+  (let* ((start (pqwave-skip-ws line 0))
+         (end (pqwave-token-end line start)))
+    (string-downcase (substring line start end))))
+
+(define (pqwave-write-line? line)
+  (string=? (pqwave-line-token line) "write"))
+
+(define (pqwave-any-line? text pred)
+  (let loop ((start 0))
+    (let ((nl (string-index text #\newline start)))
+      (if nl
+          (or (pred (substring text start nl)) (loop (+ nl 1)))
+          (pred (substring text start))))))
+
+(define (pqwave-map-lines text proc)
+  (let loop ((start 0) (out '()))
+    (let ((nl (string-index text #\newline start)))
+      (if nl
+          (loop (+ nl 1) (cons (proc (substring text start nl)) out))
+          (string-join (reverse (cons (proc (substring text start)) out))
+                       "\n")))))
+
+(define (pqwave-unquote token)
+  (let ((n (string-length token)))
+    (if (and (>= n 2)
+             (let ((first (string-ref token 0))
+                   (last (string-ref token (- n 1))))
+               (or (and (char=? first #\') (char=? last #\'))
+                   (and (char=? first #\") (char=? last #\")))))
+        (substring token 1 (- n 1))
+        token)))
+
+(define (pqwave-relative-target? token)
+  (let ((target (pqwave-unquote token)))
+    (and (> (string-length target) 0)
+         (not (char=? (string-ref target 0) #\/))
+         (not (char=? (string-ref target 0) #\$)))))
+
+;; End of the write file argument, honouring a quoted path with spaces.
+(define (pqwave-write-arg-end line arg-start)
+  (let ((n (string-length line)))
+    (if (>= arg-start n)
+        n
+        (let ((first (string-ref line arg-start)))
+          (if (or (char=? first #\') (char=? first #\"))
+              (let ((close (string-index line first (+ arg-start 1))))
+                (if close (+ close 1)
+                    (pqwave-token-end line arg-start)))
+              (pqwave-token-end line arg-start))))))
+
+;; Replace a relative file argument of a ``write`` line with RAW.
+(define (pqwave-rewrite-write-line line raw)
+  (if (not (pqwave-write-line? line))
+      line
+      (let* ((n (string-length line))
+             (start (pqwave-skip-ws line 0))
+             (arg-start (pqwave-skip-ws line (+ start 5))))
+        (if (>= arg-start n)
+            line
+            (let* ((arg-end (pqwave-write-arg-end line arg-start))
+                   (token (substring line arg-start arg-end)))
+              (if (pqwave-relative-target? token)
+                  (string-append (substring line 0 arg-start)
+                                 "'" raw "'"
+                                 (substring line arg-end))
+                  line))))))
+
+;; Offset of the first destroy/reset/exit line, else ENDC.  A write placed
+;; after ``exit`` is dead code, and after destroy/reset there may be no
+;; current plot left to write.
+(define (pqwave-cleanup-index netlist endc)
+  (let loop ((start 0))
+    (if (>= start endc)
+        endc
+        (let* ((nl (string-index netlist #\newline start))
+               (stop (if nl nl (string-length netlist)))
+               (token (pqwave-line-token (substring netlist start stop))))
+          (if (or (string=? token "destroy")
+                  (string=? token "reset")
+                  (string=? token "exit"))
+              start
+              (if nl (loop (+ nl 1)) endc))))))
+
 ;; ngspice batch mode ignores ``plot`` and does not fill ``-r`` from
 ;; control-block analyses.  Add a ``write '<raw>' all`` so the requested
 ;; raw is produced.  Single quotes are required: ngspice treats double
 ;; quotes literally in ``write``.
 (define (pqwave-inject-write netlist raw)
-  (let ((command (string-append "  write '" (string-delete #\' raw) "' all\n")))
+  (let* ((escaped (string-delete #\' raw))
+         (command (string-append "  write '" escaped "' all\n")))
     (if (string-contains netlist command)
         netlist
         (let ((endc (pqwave-last-index netlist ".endc")))
-          (if (and endc (string-contains netlist ".control"))
-              ;; Inline control block: write after its commands.
-              (string-append (substring netlist 0 endc)
-                             command
-                             (substring netlist endc))
-              ;; Analyses may live in an included file: add a block at the end.
-              ;; Match a whole ``.end`` line, not a subcircuit's ``.ends``.
-              (let* ((block (string-append "\n.control\n" command ".endc\n"))
-                     (end-line
-                      (or (pqwave-last-index netlist "\n.end\n")
-                          (if (string-suffix? "\n.end" netlist)
-                              (- (string-length netlist) 5)
-                              #f))))
-                (if end-line
-                    (string-append (substring netlist 0 end-line)
-                                   "\n" block
-                                   (substring netlist end-line))
-                    (string-append netlist block))))))))
+          (cond
+            ;; A user control block that already writes output: redirect its
+            ;; relative targets into the simulation dir instead of adding a
+            ;; second write (which may sit after ``exit`` and never run).
+            ((and endc (string-contains netlist ".control")
+                  (pqwave-any-line? netlist pqwave-write-line?))
+             (pqwave-map-lines
+              netlist
+              (lambda (line) (pqwave-rewrite-write-line line escaped))))
+            ;; Inline control block without a write: insert before the first
+            ;; destroy/reset/exit, or before ``.endc`` when it has none.
+            ((and endc (string-contains netlist ".control"))
+             (let ((pos (pqwave-cleanup-index netlist endc)))
+               (string-append (substring netlist 0 pos)
+                              command
+                              (substring netlist pos))))
+            (else
+             ;; Analyses may live in an included file: add a block at the end.
+             ;; Match a whole ``.end`` line, not a subcircuit's ``.ends``.
+             (let* ((block (string-append "\n.control\n" command ".endc\n"))
+                    (end-line
+                     (or (pqwave-last-index netlist "\n.end\n")
+                         (if (string-suffix? "\n.end" netlist)
+                             (- (string-length netlist) 5)
+                             #f))))
+               (if end-line
+                   (string-append (substring netlist 0 end-line)
+                                  "\n" block
+                                  (substring netlist end-line))
+                   (string-append netlist block)))))))))
 
 (define (&spice-netlist)
   (let* ((page (active-page))

@@ -300,6 +300,57 @@ class TestSpiceMenuActions:
         assert (work / "simulation" / "c.raw").exists()
         assert not (work / "simulation" / "c.sim.log").exists()
 
+    @staticmethod
+    def _fake_success_with_write():
+        return (
+            "#!/bin/sh\n"
+            'out=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -o) out="$2"; shift 2 ;;\n'
+            '    *) shift ;;\n'
+            "  esac\n"
+            "done\n"
+            'cat > "$out" <<\'NL\'\n'
+            "* netlist\n"
+            ".control\n"
+            "set appendwrite\n"
+            "dc vd 0 1 0.1\n"
+            "write 'rel out.raw' i(vd)\n"
+            "unset appendwrite\n"
+            "exit\n"
+            ".endc\n"
+            "R1 1 0 1k\n"
+            ".end\n"
+            "NL\n"
+        )
+
+    @staticmethod
+    def _fake_ngspice_emulating_write():
+        return (
+            "#!/bin/sh\n"
+            "# $2 is the netlist (argv: -b <cir>)\n"
+            "f=$(sed -n \"s/.*write '\\([^']*\\)'.*/\\1/p\" \"$2\" | tail -1)\n"
+            '[ -n "$f" ] && printf "raw data\\n" > "$f"\n'
+        )
+
+    def test_relative_write_is_redirected_to_simulation(self, tmp_path):
+        """A control block that writes a relative path (after ``exit`` our
+        injected write is dead) must land in simulation/, not next to the
+        schematic."""
+        proc, work = self._run_action(
+            tmp_path, "&sim-ngspice", self._fake_success_with_write(),
+            fake_ngspice=self._fake_ngspice_emulating_write())
+
+        assert proc.returncode == 0, proc.stderr
+        assert "MESSAGE:" in proc.stdout, proc.stdout
+        raw = work / "simulation" / "c.raw"
+        assert raw.exists()
+        cir = (work / "simulation" / "c.cir").read_text()
+        assert f"write '{raw}' i(vd)" in cir
+        assert "rel out.raw" not in cir
+        assert not (work / "rel.raw").exists()
+
     def test_ngspice_not_run_when_export_fails(self, tmp_path):
         marker = tmp_path / "ngspice-ran"
         ngspice = tmp_path / "bin" / "ngspice"
@@ -338,3 +389,32 @@ class TestInjectRawWrite:
         once = LeptonBridge._inject_raw_write(netlist, "/tmp/a.raw")
         twice = LeptonBridge._inject_raw_write(once, "/tmp/a.raw")
         assert once == twice
+
+    def test_relative_write_target_redirected(self):
+        """A user control block that writes a relative file would write next
+        to the schematic; redirect it instead of adding a dead write."""
+        netlist = (
+            "* n\n.control\n  set appendwrite\n  dc vd 0 1 0.1\n"
+            "  write rel.raw i(vd)\n  exit\n.endc\nR1 1 0 1k\n.end\n"
+        )
+        out = LeptonBridge._inject_raw_write(netlist, "/sim/c.raw")
+        assert "write '/sim/c.raw' i(vd)" in out
+        assert "write rel.raw" not in out
+        assert "write '/sim/c.raw' all" not in out
+
+    def test_quoted_write_target_with_space_redirected(self):
+        netlist = (
+            "* n\n.control\n  write 'my out.raw' i(vd)\n  exit\n"
+            ".endc\n.end\n"
+        )
+        out = LeptonBridge._inject_raw_write(netlist, "/sim/c.raw")
+        assert "write '/sim/c.raw' i(vd)" in out
+        assert "my out.raw" not in out
+
+    def test_injected_write_precedes_cleanup(self):
+        netlist = (
+            "* n\n.control\n  dc vd 0 1 0.1\n  destroy all\n  exit\n"
+            ".endc\n.end\n"
+        )
+        out = LeptonBridge._inject_raw_write(netlist, "/sim/c.raw")
+        assert out.index("write '/sim/c.raw' all") < out.index("destroy all")
