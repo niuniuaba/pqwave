@@ -27,6 +27,7 @@ class ControlPanel(QWidget):
         vector_selected(str): Emitted when vector combo selection changes
         add_trace_to_axis(str): Emitted when X/Y1/Y2 button clicked
         expression_changed(str): Emitted when trace expression text changes
+        overlay_requested(): Emitted when the Overlay… button is clicked
     """
 
     dataset_changed = pyqtSignal(int)
@@ -37,6 +38,7 @@ class ControlPanel(QWidget):
     measure_selected = pyqtSignal(object)  # carries FunctionInfo
     run_measure_requested = pyqtSignal()
     from_script_requested = pyqtSignal()
+    overlay_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -52,6 +54,7 @@ class ControlPanel(QWidget):
         self.x_button = None
         self.y1_button = None
         self.y2_button = None
+        self.overlay_button = None
         self._last_focused_expr: QLineEdit | None = None
 
         self._setup_ui()
@@ -153,6 +156,14 @@ class ControlPanel(QWidget):
         self.y2_button.clicked.connect(lambda: self.add_trace_to_axis.emit("Y2"))
         self.y2_button.setMaximumWidth(40)
         button_layout.addWidget(self.y2_button)
+
+        # Overlay button - add the expression to several datasets at once
+        self.overlay_button = QPushButton("Overlay…")
+        self.overlay_button.setToolTip(
+            "Add this expression once per selected dataset"
+        )
+        self.overlay_button.clicked.connect(self.overlay_requested.emit)
+        button_layout.addWidget(self.overlay_button)
 
         # Add button layout to second row
         second_row.addLayout(button_layout)

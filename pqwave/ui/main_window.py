@@ -53,9 +53,10 @@ from pqwave.models.raw_converter import (
     extract_traces_to_raw,
 )
 from pqwave.models.dataset import Dataset
-from pqwave.models.trace import AxisAssignment
+from pqwave.models.trace import AxisAssignment, Trace
 from pqwave.ui.menu_manager import MenuManager
 from pqwave.ui.control_panel import ControlPanel
+from pqwave.ui.overlay_dialog import OverlayDialog
 from pqwave.ui.mc_control_bar import MCControlBar
 from pqwave.ui.plot_widget import PlotWidget
 from pqwave.ui.trace_manager import TraceManager
@@ -2841,6 +2842,7 @@ class MainWindow(QMainWindow):
         self.control_panel.measure_selected.connect(self._on_measure_selected)
         self.control_panel.run_measure_requested.connect(self._on_run_measure)
         self.control_panel.from_script_requested.connect(self._on_from_script)
+        self.control_panel.overlay_requested.connect(self._on_overlay_requested)
 
         # Connect panel grid signals
         self.panel_grid.panel_activated.connect(self._on_panel_activated)
@@ -5921,6 +5923,62 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Error", f"Failed to add trace: {detail}")
         else:
             logger.warning(f"Unknown axis: {axis}")
+
+    def _on_overlay_requested(self):
+        """Open the overlay dialog and add the expression to chosen datasets."""
+        datasets = list(self.state.datasets)
+        if not datasets:
+            QMessageBox.warning(
+                self, "No Datasets", "Open a raw file before overlaying an expression."
+            )
+            return
+
+        expression = self.control_panel.get_expression().strip()
+        x_var = self._get_current_x_var() or ""
+        dialog = OverlayDialog(datasets, expression, x_var, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._apply_overlay(
+            dialog.expression(),
+            dialog.x_variable(),
+            dialog.axis(),
+            dialog.selected_datasets(),
+        )
+
+    def _apply_overlay(
+        self, expr: str, x_var: str, axis: str, datasets: list[Dataset]
+    ) -> tuple[list[Trace], list[tuple[Dataset, str]]]:
+        """Add *expr* once per dataset, keeping successes and reporting skips.
+
+        A dataset that cannot evaluate the expression (missing variable, parse
+        error) is recorded in the returned skip list; the traces already added
+        are never discarded.  One summary dialog is shown only if anything was
+        skipped.
+        """
+        y_axis = AxisAssignment.Y2 if axis == "Y2" else AxisAssignment.Y1
+        added: list[Trace] = []
+        skipped: list[tuple[Dataset, str]] = []
+        for ds in datasets:
+            error_out: list[str] = []
+            trace = self.trace_manager.add_trace(
+                expr, x_var, y_axis, error_out=error_out, dataset=ds
+            )
+            if trace is not None:
+                added.append(trace)
+            else:
+                reason = error_out[0] if error_out else "Unknown error"
+                skipped.append((ds, reason))
+
+        if skipped:
+            details = "\n".join(
+                f"{ds.label}: {reason}" for ds, reason in skipped
+            )
+            QMessageBox.warning(
+                self,
+                "Overlay Incomplete",
+                f"Added {len(added)} trace(s), skipped {len(skipped)}:\n{details}",
+            )
+        return added, skipped
 
     @pyqtSlot(str)
     def _on_expression_changed(self, expression):
