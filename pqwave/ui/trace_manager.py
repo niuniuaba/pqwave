@@ -929,6 +929,73 @@ class TraceManager(QtCore.QObject):
         self._refresh_legend()
         self._update_y_tick_visibility()
 
+    def refresh_traces_for_keys(self, keys: set[str]) -> None:
+        """Re-evaluate the analog traces bound to *keys* after a dataset upsert.
+
+        A trace caches its X/Y arrays when it is created, so a dataset that is
+        re-registered under the same key (reloaded file) leaves those arrays
+        pointing at stale data.  Each affected analog trace is re-evaluated
+        from its stored expression and ``metadata["x_var"]``.  A trace whose
+        dataset or series no longer resolves, or whose re-evaluated X/Y
+        lengths disagree, is dropped.  FFT, digital and bus traces keep their
+        data untouched.  The panel's plot items are rebuilt once at the end.
+        """
+        if not keys:
+            return
+
+        traces = self.state_traces
+        stale: List[Trace] = []
+        changed = False
+        for trace in traces:
+            if trace.dataset_key not in keys:
+                continue
+            if trace.trace_type != 'analog':
+                continue
+            if self._is_fft_expression(trace.expression):
+                continue
+
+            ds = self._dataset_by_key(trace.dataset_key)
+            x_var = trace.metadata.get('x_var')
+            if ds is None or not x_var:
+                stale.append(trace)
+                changed = True
+                continue
+            try:
+                evaluator = ExprEvaluator(ds.raw_file, ds.dataset_idx)
+                y_data = evaluator.evaluate(trace.expression)
+                x_data = ds.get_variable_data(x_var)
+            except Exception:
+                self.logger.warning(
+                    "Refresh failed for trace '%s' (dataset key=%r); "
+                    "dropping it",
+                    trace.expression, trace.dataset_key, exc_info=True,
+                )
+                stale.append(trace)
+                changed = True
+                continue
+            if x_data is None or y_data is None or len(x_data) != len(y_data):
+                stale.append(trace)
+                changed = True
+                continue
+
+            trace.x_data = x_data
+            trace.y_data = y_data
+            changed = True
+
+        if not changed:
+            return
+
+        # Drop traces whose dataset or series disappeared.  Match by identity:
+        # Trace is a value-equal dataclass, so list.remove() could delete a
+        # different trace that happens to hold identical data.
+        for trace in stale:
+            for idx, candidate in enumerate(traces):
+                if candidate is trace:
+                    traces.pop(idx)
+                    break
+
+        self.rebuild_from_state()
+
     # --- Trace selection ---
 
     def _on_legend_sample_right_clicked(self, plot_item) -> None:
