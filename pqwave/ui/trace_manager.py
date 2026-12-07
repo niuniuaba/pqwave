@@ -695,21 +695,66 @@ class TraceManager(QtCore.QObject):
         """Public method to refresh the legend display."""
         self._refresh_legend()
 
+    def _dataset_by_key(self, dataset_key: str) -> Optional[Dataset]:
+        """Return the registered dataset with ``dataset_key``, or None."""
+        if not dataset_key:
+            return None
+        for ds in self.state.datasets:
+            if getattr(ds, "key", "") == dataset_key:
+                return ds
+        return None
+
+    def _legend_qualifier(self, trace: Trace, group: List[Trace]) -> str:
+        """Return a ``" · <text>"`` disambiguator for a legend entry.
+
+        Traces that share an expression are grouped, so the curve alone does
+        not identify which dataset it came from.  A unique group needs no
+        qualifier.  Otherwise prefer the dataset's series label when every
+        member has one and they are all distinct; fall back to the full
+        dataset label (source plus series) when they collide.  A trace whose
+        dataset is no longer registered gets no qualifier so the legend still
+        renders.
+        """
+        if len(group) <= 1:
+            return ""
+        ds = self._dataset_by_key(trace.dataset_key)
+        if ds is None:
+            return ""
+        series_labels = []
+        for member in group:
+            member_ds = self._dataset_by_key(member.dataset_key)
+            series_labels.append(
+                getattr(member_ds, "series_label", "") if member_ds else ""
+            )
+        if all(series_labels) and len(set(series_labels)) == len(series_labels):
+            return f" · {ds.series_label}"
+        return f" · {ds.label}"
+
     def _refresh_legend(self) -> None:
         """Clear and re-populate the legend from the current trace list."""
         if not self.legend:
             return
         self.legend.clear()
+        groups: dict[str, List[Trace]] = {}
+        for t in self.state_traces:
+            groups.setdefault(t.expression, []).append(t)
         for i, (var, plot_item, y_axis) in enumerate(self.traces):
             legend_name = f"{var} @ {y_axis}"
             if i < len(self.state_traces):
-                tt = self.state_traces[i].trace_type
+                trace = self.state_traces[i]
+                qualifier = self._legend_qualifier(
+                    trace, groups.get(trace.expression, [trace])
+                )
+                tt = trace.trace_type
                 if tt == 'digital':
-                    legend_name = f"{var} [D] @ {y_axis}"
+                    legend_name = f"{var}{qualifier} [D] @ {y_axis}"
                 elif tt == 'bus':
-                    t = self.state_traces[i]
-                    n_bits = t.metadata.get('bus_width', len(t.bus_signals or []))
-                    legend_name = f"{var} [BUS:{n_bits}] @ {y_axis}"
+                    n_bits = trace.metadata.get(
+                        'bus_width', len(trace.bus_signals or [])
+                    )
+                    legend_name = f"{var}{qualifier} [BUS:{n_bits}] @ {y_axis}"
+                elif qualifier:
+                    legend_name = f"{var}{qualifier} @ {y_axis}"
             self.legend.addItem(plot_item, legend_name)
             # Apply bold styling to selected traces
             if i < len(self.state_traces) and self.state_traces[i].selected:
@@ -1197,11 +1242,15 @@ class TraceManager(QtCore.QObject):
         """Return the number of selected traces."""
         return sum(1 for t in self.state_traces if t.selected)
 
-    def remove_trace_by_variable_name(self, variable_name: str) -> bool:
+    def remove_trace_by_variable_name(self, variable_name: str,
+                                      dataset_key: Optional[str] = None) -> bool:
         """Remove a trace by variable name (unquoted or quoted).
 
         Args:
             variable_name: Variable name (e.g., 'v(out)') or quoted version.
+            dataset_key: When given, only a trace from this dataset is
+                removed; the same expression may be plotted once per dataset.
+                Without it the first name match is removed (legacy behaviour).
 
         Returns:
             True if trace was removed, False if not found.
@@ -1212,24 +1261,33 @@ class TraceManager(QtCore.QObject):
         quoted_var = f'"{target_var}"' if not (target_var.startswith('"') and target_var.endswith('"')) else target_var
         unquoted_var = target_var[1:-1] if (target_var.startswith('"') and target_var.endswith('"')) else target_var
 
-        self.logger.debug(f"remove_trace_by_variable_name: looking for '{target_var}' (quoted='{quoted_var}', unquoted='{unquoted_var}')")
+        self.logger.debug(
+            f"remove_trace_by_variable_name: looking for '{target_var}' "
+            f"(quoted='{quoted_var}', unquoted='{unquoted_var}', "
+            f"dataset_key='{dataset_key}')"
+        )
 
         # Search for matching trace in self.traces (var stored as expression string)
+        state_traces = self.state_traces
         found_index = -1
         for i, (var, plot_item, y_axis) in enumerate(self.traces):
             # var is expression string (could be quoted)
-            if var == target_var or var == quoted_var or var == unquoted_var:
-                found_index = i
-                break
-            # Also check if var matches after cleaning quotes (split_expressions logic)
-            # The split_expressions method removes surrounding quotes
-            # We'll do a simple check: remove quotes from var and compare
-            cleaned_var = var
-            if len(cleaned_var) >= 2 and cleaned_var[0] in ['"', "'"] and cleaned_var[-1] == cleaned_var[0]:
-                cleaned_var = cleaned_var[1:-1]
-            if cleaned_var == target_var or cleaned_var == unquoted_var:
-                found_index = i
-                break
+            name_matches = var == target_var or var == quoted_var or var == unquoted_var
+            if not name_matches:
+                # split_expressions removes surrounding quotes, so compare
+                # the cleaned form too.
+                cleaned_var = var
+                if len(cleaned_var) >= 2 and cleaned_var[0] in ['"', "'"] and cleaned_var[-1] == cleaned_var[0]:
+                    cleaned_var = cleaned_var[1:-1]
+                name_matches = cleaned_var in (target_var, unquoted_var)
+            if not name_matches:
+                continue
+            if dataset_key is not None:
+                state_trace = state_traces[i] if i < len(state_traces) else None
+                if state_trace is None or state_trace.dataset_key != dataset_key:
+                    continue
+            found_index = i
+            break
 
         if found_index == -1:
             self.logger.debug(f"Trace not found for variable '{variable_name}'")
@@ -1246,7 +1304,9 @@ class TraceManager(QtCore.QObject):
         # self.traces and self.state_traces may diverge after bus grouping).
         bot = None
         for t in self.state_traces:
-            if t.name == var:
+            if t.name == var and (
+                dataset_key is None or t.dataset_key == dataset_key
+            ):
                 bot = t.metadata.get('_bus_bot_item')
                 break
         if bot is not None:
@@ -1265,6 +1325,8 @@ class TraceManager(QtCore.QObject):
         # Find corresponding trace in state.traces
         state_trace_idx = -1
         for i, trace in enumerate(self.state_traces):
+            if dataset_key is not None and trace.dataset_key != dataset_key:
+                continue
             # Compare trace name (expression) with var
             if trace.name == var:
                 state_trace_idx = i
@@ -1366,26 +1428,14 @@ class TraceManager(QtCore.QObject):
         Called when the user changes the X-axis variable after traces have already been added.
         Replaces each trace's x_data with data from the new X variable and redraws plot items.
         """
-        if self.raw_file is None:
-            self.logger.warning("Cannot update X variable: no raw file loaded")
-            return
-
-        new_x_data = self.raw_file.get_variable_data(x_var_name, self.current_dataset)
-        if new_x_data is None:
-            self.logger.error(f"No data for X variable: {x_var_name}")
-            return
-
-        if np.iscomplexobj(new_x_data) and np.all(new_x_data.imag == 0):
-            new_x_data = new_x_data.real
-
         state_traces = self.state_traces
         updated_count = 0
-        for var, plot_item, y_axis in self.traces:
+        for i, (var, plot_item, y_axis) in enumerate(self.traces):
             y_log = self.y1_log if y_axis == "Y1" else self.y2_log
 
-            # Find matching trace by expression (not by index, since
-            # state_traces is a global list shared across panels).
-            trace = next((t for t in state_traces if t.expression == var), None)
+            # self.traces and self.state_traces are index-aligned: the plot
+            # items were created in the same order as the state traces.
+            trace = state_traces[i] if i < len(state_traces) else None
             if trace is None:
                 self.logger.warning(f"No state trace found for '{var}', skipping")
                 continue
@@ -1393,17 +1443,44 @@ class TraceManager(QtCore.QObject):
             # them with time-domain X variable data.
             if self._is_fft_expression(trace.expression):
                 continue
-            if len(new_x_data) != len(trace.y_data):
+
+            # Resolve the dataset this trace was evaluated against.  Legacy
+            # traces carry no key and fall back to the active dataset, then
+            # to the raw_file + current_dataset pair used by add_trace.
+            ds = self._dataset_by_key(trace.dataset_key)
+            if ds is None and not trace.dataset_key:
+                ds = self.active_dataset
+            if ds is not None:
+                x_data = ds.get_variable_data(x_var_name)
+            elif self.raw_file is not None:
+                x_data = self.raw_file.get_variable_data(
+                    x_var_name,
+                    trace.dataset_idx if trace.dataset_key else self.current_dataset,
+                )
+            else:
+                x_data = None
+            if x_data is None:
                 self.logger.warning(
-                    f"X data length ({len(new_x_data)}) doesn't match Y data length "
+                    f"No data for X variable '{x_var_name}' in trace '{var}' "
+                    f"dataset (key={trace.dataset_key!r}), skipping"
+                )
+                continue
+
+            if np.iscomplexobj(x_data) and np.all(x_data.imag == 0):
+                x_data = x_data.real
+
+            if len(x_data) != len(trace.y_data):
+                self.logger.warning(
+                    f"X data length ({len(x_data)}) doesn't match Y data length "
                     f"({len(trace.y_data)}) for trace '{var}'. Skipping."
                 )
                 continue
-            trace.x_data = new_x_data.copy()
+            trace.x_data = x_data.copy()
+            trace.metadata['x_var'] = x_var_name
 
             is_fft = self._is_fft_expression(trace.expression)
             x, y = self._apply_log10_if_needed(
-                new_x_data, trace.y_data, self.x_log, y_log, is_fft
+                trace.x_data, trace.y_data, self.x_log, y_log, is_fft
             )
 
             # Downsample and update the plot item using tiered strategy.
