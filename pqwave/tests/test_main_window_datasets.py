@@ -35,6 +35,38 @@ def test_selecting_a_dataset_changes_the_variable_source(qapp, tmp_path):
     assert w._get_variable_groups()
 
 
+def test_failed_open_rolls_back_source_registration(qapp, tmp_path, monkeypatch):
+    import pqwave.ui.main_window as main_window_module
+
+    good = tmp_path / "good.raw"
+    bad = tmp_path / "bad.raw"
+    write_binary_raw(good, [dc_plot("A", 4.5)])
+    bad.write_bytes(b"")
+
+    class _SilentBox:
+        @staticmethod
+        def warning(*args, **kwargs):
+            return None
+
+        @staticmethod
+        def critical(*args, **kwargs):
+            return None
+
+    monkeypatch.setattr(main_window_module, "QMessageBox", _SilentBox)
+
+    w = MainWindow(str(good))
+    # ApplicationState is a process-wide singleton and the suite's autouse reset
+    # clears datasets/traces but not the source registry; start from a known state.
+    w.state.source_files.clear()
+    w._load_initial_files()
+    w._load_raw_file(str(bad))
+
+    assert len(w.state.source_files) == 1
+    assert w.state.source_files[0].path == str(good)
+    # Save As Data File must still be considered single-file.
+    assert w.menu_manager._save_as_action.isEnabled()
+
+
 def test_close_dataset_removes_only_its_traces(qapp, tmp_path):
     a = tmp_path / "a.raw"
     b = tmp_path / "b.raw"

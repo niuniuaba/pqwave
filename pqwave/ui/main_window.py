@@ -5367,6 +5367,7 @@ class MainWindow(QMainWindow):
         parsing so a reload of the same file keeps its dataset keys (and the
         traces bound to them).
         """
+        created_source = None
         try:
             # 1. Resolve the source entry first: the parser needs its stable id.
             from pqwave.models.state import SourceFile
@@ -5382,6 +5383,7 @@ class MainWindow(QMainWindow):
                     id=source_id or uuid.uuid4().hex,
                 )
                 self.state.source_files.append(source)
+                created_source = source
                 self._update_save_as_enabled()
             elif not source.id:
                 source.id = source_id or uuid.uuid4().hex
@@ -5460,8 +5462,10 @@ class MainWindow(QMainWindow):
             self._process_pending_xschem_commands()
 
         except FileNotFoundError as e:
+            self._discard_created_source(created_source)
             self._show_error("File not found", f"File not found: {filename}\n\n{e}")
         except Exception as e:
+            self._discard_created_source(created_source)
             logger.exception(f"Error opening file: {filename}")
             error_msg = str(e)
             if "Invalid RAW file" in error_msg:
@@ -5474,6 +5478,23 @@ class MainWindow(QMainWindow):
                     "Error opening file",
                     f"Error opening file: {filename}\n\n{error_msg}",
                 )
+
+    def _discard_created_source(self, source) -> None:
+        """Remove a source entry registered for a load that then failed.
+
+        ``_load_raw_file`` registers the ``SourceFile`` before parsing so the
+        parser can embed a stable id in every dataset key.  If the parse fails,
+        the entry must be rolled back: leaving it behind would make
+        ``save_as_data_file`` believe the session is multi-file and refuse to
+        save a single loaded file.
+        """
+        if source is None:
+            return
+        try:
+            self.state.source_files.remove(source)
+        except ValueError:
+            return
+        self._update_save_as_enabled()
 
     def _update_window_registry_raw_file(self, raw_file_path):
         """Update window registry mapping for this window's raw file."""
