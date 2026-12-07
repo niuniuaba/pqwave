@@ -16,6 +16,57 @@ if __name__ == '__main__':
         sys.exit(1)
 
 
+def _write_dc_sweep_raw(tmp_path):
+    raw = tmp_path / "dc.raw"
+    raw.write_text(
+        "Title: dc sweep\n"
+        "Plotname: DC transfer characteristic\n"
+        "Flags: real\n"
+        "No. Variables: 2\n"
+        "No. Points: 3\n"
+        "Variables:\n"
+        "\t0\tv-sweep\tvoltage\n"
+        "\t1\tv(1)\tvoltage\n"
+        "Values:\n"
+        "0\t0.0\n"
+        "\t0.0\n"
+        "1\t1.0\n"
+        "\t0.5\n"
+        "2\t2.0\n"
+        "\t0.9\n"
+    )
+    return raw
+
+
+def test_dc_transfer_characteristic_is_not_ac(tmp_path):
+    """Regression: ``'ac' in plotname`` matched "characteristic", so a real
+    DC sweep was exposed with mag/real/imag/ph AC variants for every signal."""
+    from pqwave.models.rawfile import RawFile
+
+    rf = RawFile(str(_write_dc_sweep_raw(tmp_path)))
+    dataset = rf.datasets[0]
+
+    assert dataset["_is_ac_or_complex"] is False
+    assert rf.get_variable_names() == ["v-sweep", "v(1)"]
+
+
+def test_ac_analysis_is_still_ac(tmp_path):
+    from pqwave.models.rawfile import _parse_header_variables
+
+    header = (
+        b"Title: ac sweep\n"
+        b"Plotname: AC Analysis\n"
+        b"Flags: complex\n"
+        b"No. Variables: 1\n"
+        b"No. Points: 2\n"
+        b"Variables:\n"
+        b"\t0\tfrequency\tfrequency\n"
+        b"Binary:\n"
+    )
+    _, is_ac = _parse_header_variables(header)
+    assert is_ac is True
+
+
 def test_xyce_dialect_fallback():
     """Test that RawFile falls back to xyce/ngspice dialect when auto-detect fails."""
     from pqwave.models.rawfile import RawFile

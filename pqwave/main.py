@@ -122,9 +122,7 @@ def _run_extract_raw(
 
     dataset = raw_file.datasets[0]
 
-    plotname = dataset.get("plotname", "").lower()
-    flags = dataset.get("flags", "").lower()
-    is_ac = "ac" in plotname or "complex" in flags
+    is_ac = dataset.get("_is_ac_or_complex", False)
 
     variables = dataset.get("variables", [])
     if not variables:

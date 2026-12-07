@@ -105,6 +105,20 @@ def _decode_header_bytes(header_bytes: bytes) -> str:
     return ''.join(fixed_chars)
 
 
+def is_ac_plot(plotname: str, flags: str) -> bool:
+    """Return True when a SPICE raw plot holds complex AC data.
+
+    Match the plot *type*, not a substring: ``"ac" in plotname`` classifies
+    "DC transfer characteristic" as AC because the word contains "ac".
+    """
+    plot = plotname.strip().lower()
+    return (
+        "complex" in flags.strip().lower()
+        or plot == "ac"
+        or plot.startswith("ac ")
+    )
+
+
 def _parse_header_variables(raw_bytes: bytes):
     """Parse variable names directly from raw file bytes.
 
@@ -144,7 +158,7 @@ def _parse_header_variables(raw_bytes: bytes):
         elif low.startswith('flags:'):
             flags = line.split(':', 1)[1].strip().lower()
 
-    is_ac_or_complex = 'ac' in plotname or 'complex' in flags
+    is_ac_or_complex = is_ac_plot(plotname, flags)
 
     variables = []
     for line in lines[var_start:]:
@@ -705,11 +719,10 @@ class RawFile:
             # Add derived variables for complex vectors
             derived_vars = []
             for var_name in var_names:
-                # Check if this is a complex vector (based on plotname or flags)
+                # Check if this is a complex vector (single source of truth:
+                # the flag computed at parse time).
                 dataset = self.datasets[dataset_idx]
-                plotname = dataset.get('plotname', '').lower()
-                flags = dataset.get('flags', '').lower()
-                if 'ac' in plotname or 'complex' in flags:
+                if dataset.get('_is_ac_or_complex', False):
                     # Add derived variables
                     derived_vars.extend([
                         f'mag({var_name})',
