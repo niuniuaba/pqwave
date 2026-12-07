@@ -353,10 +353,24 @@ class TraceManager(QtCore.QObject):
                 if not t.dataset_key
             }
 
+            def _trace_identity_for(var: str) -> Tuple[str, str, str]:
+                """Identity the new trace will carry after VCD resolution."""
+                if (self.vcd_file is not None
+                        and not self._is_fft_expression(var)
+                        and self._resolve_vcd_signal(var) is not None):
+                    # VCD traces always land on Y1 and carry no dataset key.
+                    return "", var, AxisAssignment.Y1.value
+                return candidate_key, var, y_axis.value
+
+            # Resolve each variable's identity once: VCD signals always land
+            # on Y1, so the requested axis must not decide their duplicates.
+            identities = {v: _trace_identity_for(v) for v in variables}
+
             def _is_duplicate(var: str) -> bool:
-                if (candidate_key, var, y_axis.value) in existing_keyed:
+                key, expr, axis_value = identities[var]
+                if key and (key, expr, axis_value) in existing_keyed:
                     return True
-                return (var, y_axis.value) in existing_legacy
+                return (expr, axis_value) in existing_legacy
 
             filtered = [v for v in variables if not _is_duplicate(v)]
             skipped = [v for v in variables if _is_duplicate(v)]
