@@ -67,6 +67,7 @@ COMMAND_SPECS = {
 
     # Trace CRUD
     "add":           {"needs": "file_loaded", "valid_call": "add('v(ac_p)')"},
+    "add_overlay":   {"needs": "file_loaded", "valid_call": "add_overlay('v(ac_p)', datasets='all', x='time')"},
     "show":          {"needs": "trace_added", "valid_call": "show('v(ac_p)')"},
     "hide":          {"needs": "trace_added", "valid_call": "hide('v(ac_p)')"},
     "remove":        {"needs": "trace_added", "valid_call": "remove(0)"},
