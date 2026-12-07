@@ -1,7 +1,7 @@
 ;; pqwave menu additions for lepton-schematic.
 ;; Load via user gschemrc: add (load "/path/to/menu-additions.scm") to
 ;;   ~/.config/lepton-eda/gschemrc
-;; VERSION: 9
+;; VERSION: 11
 
 (use-modules (srfi srfi-1) (srfi srfi-13) (ice-9 textual-ports)
              (lepton page) (lepton log)
@@ -40,6 +40,62 @@
           (loop (+ pos 1) pos)
           found))))
 
+;; Quote S for safe use as one POSIX shell word.
+(define (pqwave-sh-quote s)
+  (call-with-output-string
+    (lambda (port)
+      (display #\' port)
+      (string-for-each
+        (lambda (c)
+          (if (char=? c #\')
+              (display "'\\''" port)
+              (display c port)))
+        s)
+      (display #\' port))))
+
+;; Last LIMIT characters of PATH, with a marker when truncated.  Returns
+;; "" when PATH does not exist.
+(define (pqwave-tail path limit)
+  (if (file-exists? path)
+      (let ((text (pqwave-read-file path)))
+        (if (> (string-length text) limit)
+            (string-append "...\n"
+                           (substring text (- (string-length text) limit)))
+            text))
+      ""))
+
+;; Export CIR from FILENAME (a path relative to RUN-DIR) with
+;; lepton-netlist.  Returns #t only when lepton-netlist exits 0 *and*
+;; wrote a non-empty netlist.  Any previous CIR is removed first, so a
+;; failure can never leave a stale netlist behind.  Combined stdout and
+;; stderr go to LOG.
+(define (pqwave-export-netlist run-dir filename cir log)
+  (when (file-exists? cir) (delete-file cir))
+  (let ((status
+         (pqwave-with-cwd
+          run-dir
+          (lambda ()
+            (system* "sh" "-c"
+              (string-append
+               "lepton-netlist -g spice-sdb -o " (pqwave-sh-quote cir)
+               " " (pqwave-sh-quote filename)
+               " > " (pqwave-sh-quote log) " 2>&1"))))))
+    (and status
+         (zero? status)
+         (file-exists? cir)
+         (> (stat:size (stat cir)) 0))))
+
+;; Report a failed export, quoting the tail of lepton-netlist's output.
+(define (pqwave-netlist-failure cir log)
+  (schematic-error-dialog
+   (string-append "SPICE netlist failed:\n" cir)
+   #:secondary-text
+   (string-append
+    "lepton-netlist did not write a netlist. Its output:\n\n"
+    (let ((tail (pqwave-tail log 1200)))
+      (if (string=? tail "") "(no output)" tail))
+    "\n\nFull log: " log)))
+
 ;; ngspice batch mode ignores ``plot`` and does not fill ``-r`` from
 ;; control-block analyses.  Add a ``write '<raw>' all`` so the requested
 ;; raw is produced.  Single quotes are required: ngspice treats double
@@ -76,16 +132,17 @@
              (dir (car parts))
              (name (cdr parts))
              (sim-dir (string-append dir "/simulation"))
-             (cir (string-append sim-dir "/" name ".cir")))
+             (cir (string-append sim-dir "/" name ".cir"))
+             (log (string-append sim-dir "/" name ".netlist.log")))
         (system* "mkdir" "-p" sim-dir)
         (catch #t
           (lambda ()
-            (pqwave-with-cwd
-             dir
-             (lambda ()
-               (system* "lepton-netlist" "-g" "spice-sdb" "-o" cir filename)))
-            (schematic-message-dialog
-             (string-append "SPICE netlist written:\n" cir)))
+            (if (pqwave-export-netlist dir filename cir log)
+                (begin
+                  (when (file-exists? log) (delete-file log))
+                  (schematic-message-dialog
+                   (string-append "SPICE netlist written:\n" cir)))
+                (pqwave-netlist-failure cir log)))
           (lambda (key . args)
             (schematic-error-dialog
              (string-append "SPICE netlist failed:\n"
@@ -102,32 +159,50 @@
              (name (cdr parts))
              (sim-dir (string-append dir "/simulation"))
              (cir (string-append sim-dir "/" name ".cir"))
+             (log (string-append sim-dir "/" name ".netlist.log"))
+             (sim-log (string-append sim-dir "/" name ".sim.log"))
              (raw (string-append sim-dir "/" name ".raw")))
         (system* "mkdir" "-p" sim-dir)
         (catch #t
           (lambda ()
-            ;; Run from the schematic dir so .INCLUDE ./Simulation.cmd
-            ;; resolves, and add an explicit write of the current plot
-            ;; (batch ngspice ignores the control block's ``plot``).
-            (let ((status
-                   (pqwave-with-cwd
-                    dir
-                    (lambda ()
-                      (system* "lepton-netlist" "-g" "spice-sdb" "-o" cir filename)
-                      (pqwave-write-file
-                       cir
-                       (pqwave-inject-write (pqwave-read-file cir) raw))
-                      (when (file-exists? raw) (delete-file raw))
-                      (system* "ngspice" "-b" cir)))))
-              (if (and status (= status 0)
-                       (file-exists? raw)
-                       (> (stat:size (stat raw)) 0))
-                  (schematic-message-dialog
-                   (string-append "Simulation complete:\n" raw))
-                  (schematic-error-dialog
-                   (string-append "Simulation produced no raw file:\n" raw)
-                   #:secondary-text
-                   "ngspice exited without data. Check the terminal for errors."))))
+            ;; Never simulate a stale netlist: the export must succeed first.
+            (if (not (pqwave-export-netlist dir filename cir log))
+                (pqwave-netlist-failure cir log)
+                (begin
+                  (when (file-exists? log) (delete-file log))
+                  ;; Run from the schematic dir so .INCLUDE ./Simulation.cmd
+                  ;; resolves, and add an explicit write of the current plot
+                  ;; (batch ngspice ignores the control block's ``plot``).
+                  (let ((status
+                         (pqwave-with-cwd
+                          dir
+                          (lambda ()
+                            (pqwave-write-file
+                             cir
+                             (pqwave-inject-write (pqwave-read-file cir) raw))
+                            (when (file-exists? raw) (delete-file raw))
+                            ;; Capture ngspice's diagnostics so the failure
+                            ;; dialog can name a file the user can open, not
+                            ;; just the terminal that launched lepton-schematic.
+                            (system* "sh" "-c"
+                              (string-append
+                               "ngspice -b " (pqwave-sh-quote cir)
+                               " > " (pqwave-sh-quote sim-log) " 2>&1"))))))
+                    (if (and status (= status 0)
+                             (file-exists? raw)
+                             (> (stat:size (stat raw)) 0))
+                        (begin
+                          (when (file-exists? sim-log) (delete-file sim-log))
+                          (schematic-message-dialog
+                           (string-append "Simulation complete:\n" raw)))
+                        (schematic-error-dialog
+                         (string-append "Simulation produced no raw file:\n" raw)
+                         #:secondary-text
+                         (string-append
+                          "ngspice did not produce data. Its output:\n\n"
+                          (let ((tail (pqwave-tail sim-log 1200)))
+                            (if (string=? tail "") "(no output)" tail))
+                          "\n\nFull log: " sim-log)))))))
           (lambda (key . args)
             (schematic-error-dialog
              (string-append "Simulation failed:\n"

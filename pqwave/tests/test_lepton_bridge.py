@@ -122,6 +122,200 @@ class TestLeptonSimulateRawHandling:
         assert raw.read_text() == "plain-netlist data"
 
 
+class TestSpiceMenuActions:
+    """Netlist > SPICE and Simulation > ngspice must not claim success when
+    ``lepton-netlist`` fails.
+
+    The real ``menu-additions.scm`` is loaded into Guile with stub
+    ``(schematic ...)`` / ``(lepton ...)`` modules and a fake
+    ``lepton-netlist`` executable on PATH, so the Scheme control flow runs
+    unchanged.  Regression for the bug where a failed export still showed
+    "SPICE netlist written".
+    """
+
+    @staticmethod
+    def _repo_root():
+        from pathlib import Path
+        return Path(__file__).resolve().parents[2]
+
+    @classmethod
+    def _run_action(cls, tmp_path, action, fake_netlist, sch_name="c.sch",
+                    fake_ngspice=None):
+        import os
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        guile = shutil.which("guile")
+        if guile is None:
+            pytest.skip("guile not installed")
+
+        root = cls._repo_root()
+        stubs = tmp_path / "stubs"
+        bin_dir = tmp_path / "bin"
+        work = tmp_path / "work"
+        for d in (stubs / "schematic", stubs / "lepton", bin_dir, work):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (stubs / "schematic" / "menu.scm").write_text(
+            "(define-module (schematic menu))\n"
+            "(export %main-menu-list)\n"
+            "(define %main-menu-list\n"
+            "  (list (list \"_File\" (list (list \"Quit\" 'quit #f)))\n"
+            "        (list \"_Netlist\" (list (list \"1 net\" 'net #f)))\n"
+            "        (list \"_Help\" (list (list \"About\" 'about #f)))))\n"
+        )
+        (stubs / "schematic" / "dialog.scm").write_text(
+            "(define-module (schematic dialog))\n"
+            "(export schematic-message-dialog schematic-error-dialog)\n"
+            "(define (schematic-message-dialog message)\n"
+            "  (format #t \"MESSAGE:~A\\n\" message))\n"
+            "(define* (schematic-error-dialog text #:key secondary-text title)\n"
+            "  (format #t \"ERROR:~A\\nSECONDARY:~A\\n\"\n"
+            "          text (or secondary-text \"\")))\n"
+        )
+        (stubs / "lepton" / "page.scm").write_text(
+            "(define-module (lepton page))\n"
+            "(export active-page page-filename)\n"
+            "(define (active-page) (getenv \"PQWAVE_TEST_SCH\"))\n"
+            "(define (page-filename p) p)\n"
+        )
+        (stubs / "lepton" / "log.scm").write_text(
+            "(define-module (lepton log))\n"
+        )
+
+        fake = bin_dir / "lepton-netlist"
+        fake.write_text(fake_netlist)
+        fake.chmod(0o755)
+        if fake_ngspice is not None:
+            ngspice = bin_dir / "ngspice"
+            ngspice.write_text(fake_ngspice)
+            ngspice.chmod(0o755)
+
+        sch = work / sch_name
+        sch.write_text("v 20220529 2\n")
+
+        runner = tmp_path / "run.scm"
+        runner.write_text(
+            f'(load "{root}/pqwave/bridge/lepton/menu-additions.scm")\n'
+            f"({action})\n"
+        )
+
+        env = dict(os.environ)
+        env["GUILE_LOAD_PATH"] = str(stubs)
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        env["PQWAVE_TEST_SCH"] = str(sch)
+        env["GUILE_AUTO_COMPILE"] = "0"
+        proc = subprocess.run(
+            [guile, "--no-auto-compile", "-s", str(runner)],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        return proc, work
+
+    @staticmethod
+    def _fake_failure():
+        return (
+            "#!/bin/sh\n"
+            "echo 'fatal: invalid attribute' >&2\n"
+            "exit 1\n"
+        )
+
+    @staticmethod
+    def _fake_success():
+        return (
+            "#!/bin/sh\n"
+            'out=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -o) out="$2"; shift 2 ;;\n'
+            '    *) shift ;;\n'
+            "  esac\n"
+            "done\n"
+            "printf '* netlist\\n.end\\n' > \"$out\"\n"
+        )
+
+    def test_failure_shows_error_and_removes_stale_netlist(self, tmp_path):
+        stale = tmp_path / "work" / "simulation" / "c.cir"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_text("* stale netlist\n")
+
+        proc, work = self._run_action(tmp_path, "&spice-netlist",
+                                      self._fake_failure())
+
+        assert proc.returncode == 0, proc.stderr
+        assert "ERROR:" in proc.stdout
+        assert "MESSAGE:" not in proc.stdout, proc.stdout
+        assert "invalid attribute" in proc.stdout, proc.stdout
+        assert not (work / "simulation" / "c.cir").exists(), (
+            "a failed export must not leave a stale netlist behind")
+
+    def test_success_reports_written_file(self, tmp_path):
+        # A path with a space and a single quote exercises shell quoting.
+        proc, work = self._run_action(
+            tmp_path, "&spice-netlist", self._fake_success(),
+            sch_name="it's a dir.sch")
+
+        assert proc.returncode == 0, proc.stderr
+        assert "MESSAGE:" in proc.stdout, proc.stdout
+        assert "ERROR:" not in proc.stdout, proc.stdout
+        assert (work / "simulation" / "it's a dir.cir").read_text() == (
+            "* netlist\n.end\n")
+        assert not (work / "simulation" / "it's a dir.netlist.log").exists()
+
+    @staticmethod
+    def _fake_ngspice_failure():
+        return (
+            "#!/bin/sh\n"
+            "echo 'ngspice: fatal: no such device vds' >&2\n"
+            "exit 1\n"
+        )
+
+    @staticmethod
+    def _fake_ngspice_success():
+        return (
+            "#!/bin/sh\n"
+            'cir="$2"\n'
+            'printf "raw data\\n" > "${cir%.cir}.raw"\n'
+        )
+
+    def test_simulation_failure_writes_log_referenced_by_dialog(self, tmp_path):
+        proc, work = self._run_action(
+            tmp_path, "&sim-ngspice", self._fake_success(),
+            fake_ngspice=self._fake_ngspice_failure())
+
+        assert proc.returncode == 0, proc.stderr
+        assert "ERROR:" in proc.stdout
+        log = work / "simulation" / "c.sim.log"
+        assert "Full log: " + str(log) in proc.stdout, proc.stdout
+        assert log.exists()
+        assert "no such device vds" in log.read_text()
+
+    def test_simulation_success_removes_log(self, tmp_path):
+        proc, work = self._run_action(
+            tmp_path, "&sim-ngspice", self._fake_success(),
+            fake_ngspice=self._fake_ngspice_success())
+
+        assert proc.returncode == 0, proc.stderr
+        assert "MESSAGE:" in proc.stdout, proc.stdout
+        assert (work / "simulation" / "c.raw").exists()
+        assert not (work / "simulation" / "c.sim.log").exists()
+
+    def test_ngspice_not_run_when_export_fails(self, tmp_path):
+        marker = tmp_path / "ngspice-ran"
+        ngspice = tmp_path / "bin" / "ngspice"
+        ngspice.parent.mkdir(parents=True, exist_ok=True)
+        ngspice.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
+        ngspice.chmod(0o755)
+
+        proc, work = self._run_action(tmp_path, "&sim-ngspice",
+                                      self._fake_failure())
+
+        assert proc.returncode == 0, proc.stderr
+        assert "ERROR:" in proc.stdout
+        assert "SPICE netlist failed" in proc.stdout
+        assert not marker.exists(), "ngspice must not run on a failed export"
+
+
 class TestInjectRawWrite:
     def test_inline_control_writes_before_endc(self):
         netlist = (
