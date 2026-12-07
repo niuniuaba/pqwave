@@ -37,7 +37,7 @@ class TestMultiDatasetState:
         assert len(state.panels["test_p"].traces) == 1
         assert state.panels["test_p"].traces[0].name == "t1"
 
-    def test_remove_dataset_adjusts_indices(self, state):
+    def test_remove_dataset_does_not_renumber_legacy_indices(self, state):
         state.datasets = ["ds0", "ds1", "ds2"]
         panel = state.register_panel("test_p")
         state.active_panel_id = "test_p"
@@ -45,7 +45,10 @@ class TestMultiDatasetState:
                     y_data=np.array([2.0]), dataset_idx=2)
         state.panels["test_p"].traces = [t2]
         state.remove_dataset(0)
-        assert state.panels["test_p"].traces[0].dataset_idx == 1
+        # Local indices are file-scoped and are not renumbered across files.
+        assert state.datasets == ["ds1", "ds2"]
+        assert state.panels["test_p"].traces == [t2]
+        assert state.panels["test_p"].traces[0].dataset_idx == 2
 
     def test_clear_datasets(self, state):
         state.datasets = ["ds0", "ds1"]
