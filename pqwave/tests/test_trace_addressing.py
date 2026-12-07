@@ -56,3 +56,17 @@ def test_remove_by_key_removes_exactly_one(qapp, tmp_path):
     tm.add_trace("i(vd)", "v-sweep", dataset=state.datasets[1])
     assert tm.remove_trace_by_variable_name("i(vd)", dataset_key="s1#1.0")
     assert [t.dataset_key for t in tm.state_traces] == ["s1#0.0"]
+
+
+def test_cursor_update_keeps_dataset_qualifier(qapp, tmp_path):
+    state, tm = _tm(qapp, tmp_path)
+    tm.add_trace("i(vd)", "v-sweep", dataset=state.datasets[0])
+    tm.add_trace("i(vd)", "v-sweep", dataset=state.datasets[1])
+    tm.update_legend_cursor_values(0.0, None)
+    labels = [
+        tm.legend.getLabel(plot_item).text
+        for _var, plot_item, _y_axis in tm.traces
+    ]
+    assert "v(g) = 4.5 V" in labels[0]
+    assert "v(g) = 6.5 V" in labels[1]
+

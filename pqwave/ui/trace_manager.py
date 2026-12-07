@@ -730,6 +730,20 @@ class TraceManager(QtCore.QObject):
             return f" · {ds.series_label}"
         return f" · {ds.label}"
 
+    def _legend_base_name(self, trace: Trace, group: List[Trace]) -> str:
+        """Build the legend label without cursor-value suffixes.
+
+        Shared by ``_refresh_legend`` and ``update_legend_cursor_values`` so a
+        cursor update cannot drop the dataset qualifier or the type suffix.
+        """
+        name = f"{trace.expression}{self._legend_qualifier(trace, group)}"
+        if trace.trace_type == 'digital':
+            name += " [D]"
+        elif trace.trace_type == 'bus':
+            n_bits = trace.metadata.get('bus_width', len(trace.bus_signals or []))
+            name += f" [BUS:{n_bits}]"
+        return f"{name} @ {trace.y_axis.value}"
+
     def _refresh_legend(self) -> None:
         """Clear and re-populate the legend from the current trace list."""
         if not self.legend:
@@ -742,19 +756,9 @@ class TraceManager(QtCore.QObject):
             legend_name = f"{var} @ {y_axis}"
             if i < len(self.state_traces):
                 trace = self.state_traces[i]
-                qualifier = self._legend_qualifier(
+                legend_name = self._legend_base_name(
                     trace, groups.get(trace.expression, [trace])
                 )
-                tt = trace.trace_type
-                if tt == 'digital':
-                    legend_name = f"{var}{qualifier} [D] @ {y_axis}"
-                elif tt == 'bus':
-                    n_bits = trace.metadata.get(
-                        'bus_width', len(trace.bus_signals or [])
-                    )
-                    legend_name = f"{var}{qualifier} [BUS:{n_bits}] @ {y_axis}"
-                elif qualifier:
-                    legend_name = f"{var}{qualifier} @ {y_axis}"
             self.legend.addItem(plot_item, legend_name)
             # Apply bold styling to selected traces
             if i < len(self.state_traces) and self.state_traces[i].selected:
@@ -1519,6 +1523,9 @@ class TraceManager(QtCore.QObject):
 
         state_traces = self.state_traces
         self.last_cursor_y = {}  # trace name -> Y value at XA cursor
+        groups: dict[str, List[Trace]] = {}
+        for t in state_traces:
+            groups.setdefault(t.expression, []).append(t)
 
         for i, (var, plot_item, y_axis) in enumerate(self.traces):
             trace = state_traces[i] if i < len(state_traces) else None
@@ -1526,7 +1533,9 @@ class TraceManager(QtCore.QObject):
                 self.logger.warning(f"No state trace found for legend item {i}")
                 continue
 
-            base_name = f"{var} @ {y_axis}"
+            base_name = self._legend_base_name(
+                trace, groups.get(trace.expression, [trace])
+            )
 
             # Collect Y values for visible X cursors. Store XA value for back-annotation.
             values = []
