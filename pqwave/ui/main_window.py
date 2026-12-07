@@ -6057,8 +6057,12 @@ class MainWindow(QMainWindow):
         expression = self.control_panel.get_expression().strip()
         x_var = self._get_current_x_var() or ""
         dialog = OverlayDialog(datasets, expression, x_var, parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
+        dialog.setAttribute(QtCore_Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.accepted.connect(lambda: self._apply_overlay_from_dialog(dialog))
+        dialog.show()
+
+    def _apply_overlay_from_dialog(self, dialog: OverlayDialog) -> None:
+        """Apply the choices of a modeless overlay dialog."""
         self._apply_overlay(
             dialog.expression(),
             dialog.x_variable(),
