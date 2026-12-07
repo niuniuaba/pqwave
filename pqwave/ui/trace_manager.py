@@ -978,6 +978,14 @@ class TraceManager(QtCore.QObject):
                 changed = True
                 continue
 
+            # Mirror the creation path (add_trace): a complex X column whose
+            # imaginary part is all zero is stored as its real part.  Complex
+            # plots upcast every column, and the rebuild hands X to the plot
+            # item, which rejects complex data ("Can not plot complex data
+            # types") after self.traces has already been cleared.
+            if np.iscomplexobj(x_data) and np.all(x_data.imag == 0):
+                x_data = x_data.real
+
             trace.x_data = x_data
             trace.y_data = y_data
             changed = True
