@@ -1454,14 +1454,30 @@ class TraceManager(QtCore.QObject):
                 return
 
             state_traces = self.state_traces
-            for i, (var, plot_item, y_axis) in enumerate(self.traces):
+            # Overlay traces carry the same expression once per dataset, so an
+            # expression-only lookup would return the first match for every
+            # duplicate and refill the later plot items with dataset 1's data.
+            # self.traces is appended in step with state_traces, so consume
+            # each match once, in order, to keep the pairing per dataset.
+            unmatched = list(state_traces)
+            for var, plot_item, y_axis in self.traces:
                 y_log = self.y1_log if y_axis == "Y1" else self.y2_log
 
-                # Find matching trace by expression — self.state_traces is a
-                # global list shared across all panels, so indexed lookup
-                # (state_traces[i]) is WRONG when multiple panels exist.
-                # Match by expression instead.
-                trace = next((t for t in state_traces if t.expression == var), None)
+                idx = next(
+                    (j for j, t in enumerate(unmatched)
+                     if t.expression == var
+                     and getattr(t.y_axis, "value", t.y_axis) == y_axis),
+                    None,
+                )
+                if idx is None:
+                    # Axis may disagree after legacy state migrations; fall
+                    # back to the next unconsumed trace with this expression.
+                    idx = next(
+                        (j for j, t in enumerate(unmatched)
+                         if t.expression == var),
+                        None,
+                    )
+                trace = unmatched.pop(idx) if idx is not None else None
                 if trace is not None:
                     x_orig = trace.x_data
                     y_orig = trace.y_data
@@ -1772,12 +1788,12 @@ class TraceManager(QtCore.QObject):
             y_mask = y > 0
             if y_mask.any():
                 y = np.log10(y[y_mask])
-                if x_log:
-                    x = x[y_mask]
+                # Drop the same points from X whatever its scale: a linear X
+                # left unfiltered would no longer match the length of Y.
+                x = x[y_mask]
             else:
                 y = np.array([0.0])
-                if x_log:
-                    x = np.array([0.0])
+                x = np.array([0.0])
 
         return x, y
 
