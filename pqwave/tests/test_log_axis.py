@@ -185,6 +185,38 @@ def test_axis_manager_keeps_linear_range_in_state():
         pw.close()
 
 
+def test_log_toggle_reapplies_manual_range_instead_of_auto_ranging(
+    qapp, tmp_path
+):
+    """A range set before switching scale must survive the switch.
+
+    Enabling log mode used to auto-range unconditionally, so 0.001..100
+    entered in linear mode was replaced by the data's own bounds (about
+    10^-12..10^2) once the axis became logarithmic.
+    """
+    from pqwave.models.state import AxisId
+    from pqwave.tests.raw_fixtures import write_binary_raw, dc_plot
+    from pqwave.ui.main_window import MainWindow
+
+    raw = tmp_path / "a.raw"
+    write_binary_raw(raw, [dc_plot("A", 4.5)])
+    w = MainWindow(str(raw))
+    try:
+        w._load_initial_files()
+        w.trace_manager.add_trace(
+            "-i(vd)", "v-sweep", dataset=w.state.datasets[0]
+        )
+        w.axis_manager.set_axis_range(AxisId.Y1, 0.001, 100.0)
+        w.axis_manager.set_axis_log_mode(AxisId.Y1, True)
+
+        lo, hi = w.plot_widget.plotItem.vb.viewRange()[1]
+        assert abs(lo - (-3.0)) < 1e-6, f"lower bound is {lo}, expected -3"
+        assert abs(hi - 2.0) < 1e-6, f"upper bound is {hi}, expected 2"
+    finally:
+        w.close()
+        w.deleteLater()
+
+
 def main():
     tests = [
         test_class_is_axis_item_subclass,
@@ -199,6 +231,7 @@ def main():
         test_set_axis_range_converts_linear_bounds_in_log_mode,
         test_set_axis_range_is_unchanged_in_linear_mode,
         test_axis_manager_keeps_linear_range_in_state,
+        test_log_toggle_reapplies_manual_range_instead_of_auto_ranging,
     ]
     failures = []
     for fn in tests:

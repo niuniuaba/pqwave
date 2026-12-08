@@ -6523,7 +6523,7 @@ class MainWindow(QMainWindow):
         axis_map = {"bottom": AxisId.X, "left": AxisId.Y1, "right": AxisId.Y2}
         axis_id = axis_map.get(orientation)
         if axis_id is not None:
-            self.axis_manager.auto_range_axis(axis_id)
+            self._apply_range_or_auto(axis_id)
 
     @pyqtSlot(str, bool)
     def _on_axis_log_mode_changed_from_manager(self, axis_id, log_mode):
@@ -6534,9 +6534,22 @@ class MainWindow(QMainWindow):
         # Update traces for new log mode
         self.trace_manager.update_traces_for_log_mode()
 
-        # Auto-range the affected axis so the view adjusts to the
-        # log10-transformed data range.
-        self.axis_manager.auto_range_axis(AxisId(axis_id))
+        # Re-apply a user-set range or fit the transformed data.
+        self._apply_range_or_auto(AxisId(axis_id))
+
+    def _apply_range_or_auto(self, axis_id: AxisId) -> None:
+        """Restore an explicit range after a scale change, else auto-range.
+
+        Switching log mode used to auto-range unconditionally, silently
+        discarding a range the user had entered (0.001..100 became the
+        data's own 10^-12..10^2 bounds).  The stored bounds are linear, so
+        set_axis_range converts them to the new ViewBox coordinates.
+        """
+        config = self.state.get_axis_config(axis_id)
+        if config.range and not config.auto_range:
+            self.axis_manager.set_axis_range(axis_id, *config.range)
+        else:
+            self.axis_manager.auto_range_axis(axis_id)
 
     @pyqtSlot(str, float, float)
     def _on_axis_range_changed(self, axis_id, min_val, max_val):
