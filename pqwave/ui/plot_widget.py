@@ -13,6 +13,7 @@ This module provides a PlotWidget subclass that adds:
 - Grid and styling with system theme colors
 """
 
+import math
 from typing import TYPE_CHECKING, Optional
 import pyqtgraph as pg
 from PyQt6.QtWidgets import QGraphicsTextItem, QInputDialog
@@ -563,13 +564,39 @@ class PlotWidget(pg.PlotWidget):
             self.plotItem.setLabel('right', label)
 
     def set_axis_range(self, axis: str, min_val: float, max_val: float) -> None:
-        """Set range for an axis."""
+        """Set range for an axis.
+
+        ``min_val``/``max_val`` are user-facing linear values.  In log mode
+        the ViewBox holds exponent coordinates, so the bounds are converted
+        with log10; applying them unchanged would show a range like
+        10^0.001..10^100 and flatten the trace against the bottom edge.
+        """
         if axis == 'X':
-            self.plotItem.setXRange(min_val, max_val, padding=0)
+            lo, hi = self._to_view_range(min_val, max_val, self._x_log_mode)
+            self.plotItem.setXRange(lo, hi, padding=0)
         elif axis == 'Y1':
-            self.plotItem.setYRange(min_val, max_val, padding=0)
+            lo, hi = self._to_view_range(min_val, max_val, self._y1_log_mode)
+            self.plotItem.setYRange(lo, hi, padding=0)
         elif axis == 'Y2' and self.y2_viewbox:
-            self.y2_viewbox.setYRange(min_val, max_val, padding=0)
+            lo, hi = self._to_view_range(min_val, max_val, self._y2_log_mode)
+            self.y2_viewbox.setYRange(lo, hi, padding=0)
+
+    @staticmethod
+    def _to_view_range(min_val: float, max_val: float,
+                       log_mode: bool) -> tuple[float, float]:
+        """Map user-facing bounds to ViewBox coordinates for the axis mode.
+
+        Non-positive bounds have no logarithmic value; the lower bound is
+        floored well below any real data instead of producing -inf.
+        """
+        if not log_mode:
+            return min_val, max_val
+        if max_val <= 0:
+            # Degenerate input (no positive value to span); leave it to
+            # pyqtgraph rather than inventing an exponent range.
+            return min_val, max_val
+        lo = math.log10(min_val) if min_val > 0 else math.log10(max_val) - 12.0
+        return lo, math.log10(max_val)
 
     def auto_range_axis(self, axis: str) -> None:
         """Auto-range a single axis while preserving the other axis range.

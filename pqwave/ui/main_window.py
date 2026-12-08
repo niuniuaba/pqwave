@@ -583,15 +583,22 @@ class MainWindow(QMainWindow):
                     return float(v)
 
             if xmin is not None or xmax is not None:
+                # Current bounds come back in ViewBox coordinates (log10 on a
+                # log axis); the API takes user-facing linear values, so both
+                # the fallback and the new bounds reach set_axis_range linear.
                 cur = pw.getAxis("bottom").range
+                if pw.get_axis_log_mode('X'):
+                    cur = (pw._log_to_linear(cur[0]), pw._log_to_linear(cur[1]))
                 lo = _to_float(xmin) if xmin is not None else cur[0]
                 hi = _to_float(xmax) if xmax is not None else cur[1]
-                pw.setXRange(lo, hi, padding=0)
+                pw.set_axis_range('X', lo, hi)
             if ymin is not None or ymax is not None:
                 cur = pw.getAxis("left").range
+                if pw.get_axis_log_mode('Y1'):
+                    cur = (pw._log_to_linear(cur[0]), pw._log_to_linear(cur[1]))
                 lo = _to_float(ymin) if ymin is not None else cur[0]
                 hi = _to_float(ymax) if ymax is not None else cur[1]
-                pw.setYRange(lo, hi, padding=0)
+                pw.set_axis_range('Y1', lo, hi)
 
         elif action == "log_x":
             on = bool(kwargs.get("on", True))

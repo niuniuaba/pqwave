@@ -132,6 +132,59 @@ def test_linked_viewbox_is_never_put_into_log_mode():
     pw.close()
 
 
+def test_set_axis_range_converts_linear_bounds_in_log_mode():
+    """A range set on a log axis is entered in linear units.
+
+    The ViewBox holds exponents, so 0.001..100 must become -3..2; passing the
+    linear numbers through unchanged shows 10^2..10^100 and flattens the data.
+    """
+    from pqwave.ui.plot_widget import PlotWidget
+    _app()
+    pw = PlotWidget()
+    try:
+        pw.set_axis_log_mode('Y1', True)
+        pw.set_axis_range('Y1', 0.001, 100.0)
+        lo, hi = pw.plotItem.vb.viewRange()[1]
+        assert abs(lo - (-3.0)) < 1e-9, f"lower bound is {lo}, expected -3"
+        assert abs(hi - 2.0) < 1e-9, f"upper bound is {hi}, expected 2"
+    finally:
+        pw.close()
+
+
+def test_set_axis_range_is_unchanged_in_linear_mode():
+    from pqwave.ui.plot_widget import PlotWidget
+    _app()
+    pw = PlotWidget()
+    try:
+        pw.set_axis_range('Y1', 0.001, 100.0)
+        lo, hi = pw.plotItem.vb.viewRange()[1]
+        assert abs(lo - 0.001) < 1e-9 and abs(hi - 100.0) < 1e-9
+    finally:
+        pw.close()
+
+
+def test_axis_manager_keeps_linear_range_in_state():
+    """AxisConfig stores the user's linear bounds; the view gets log10."""
+    from pqwave.models.state import ApplicationState, AxisId
+    from pqwave.ui.axis_manager import AxisManager
+    from pqwave.ui.plot_widget import PlotWidget
+    _app()
+    state = ApplicationState()
+    state.register_panel("p")
+    state.active_panel_id = "p"
+    pw = PlotWidget()
+    try:
+        manager = AxisManager(pw, state)
+        manager.set_axis_log_mode(AxisId.Y1, True)
+        manager.set_axis_range(AxisId.Y1, 0.001, 100.0)
+        config = state.get_axis_config(AxisId.Y1)
+        assert config.range == (0.001, 100.0)
+        lo, hi = pw.plotItem.vb.viewRange()[1]
+        assert abs(lo - (-3.0)) < 1e-6 and abs(hi - 2.0) < 1e-6
+    finally:
+        pw.close()
+
+
 def main():
     tests = [
         test_class_is_axis_item_subclass,
@@ -143,6 +196,9 @@ def main():
         test_callback_receives_orientation_and_new_mode,
         test_pqwave_and_pyqtgraph_log_flags_stay_in_sync,
         test_linked_viewbox_is_never_put_into_log_mode,
+        test_set_axis_range_converts_linear_bounds_in_log_mode,
+        test_set_axis_range_is_unchanged_in_linear_mode,
+        test_axis_manager_keeps_linear_range_in_state,
     ]
     failures = []
     for fn in tests:
