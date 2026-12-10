@@ -717,6 +717,10 @@ class TraceManager(QtCore.QObject):
         """
         if len(group) <= 1:
             return ""
+        if trace.name != trace.expression:
+            # A user alias is the complete label the user chose; appending the
+            # dataset would show the alias next to a name the user replaced.
+            return ""
         ds = self._dataset_by_key(trace.dataset_key)
         if ds is None:
             return ""

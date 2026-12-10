@@ -131,6 +131,69 @@ def test_remove_trace_after_alias_clears_state(window, app):
         "aliased trace left a ghost behind in state"
 
 
+def _overlay_window(qapp, tmp_path, monkeypatch):
+    """Window with two datasets and one overlaid trace per dataset."""
+    import pqwave.ui.main_window as main_window_module
+    from pqwave.tests.raw_fixtures import write_binary_raw, dc_plot
+
+    class _SilentBox:
+        @classmethod
+        def warning(cls, *args, **kwargs):
+            return None
+
+    a = tmp_path / "a.raw"
+    b = tmp_path / "b.raw"
+    write_binary_raw(a, [dc_plot("A", 4.5)])
+    write_binary_raw(b, [dc_plot("B", 6.5)])
+    w = MainWindow(str(a))
+    w._load_initial_files()
+    w._load_raw_file(str(b))
+    monkeypatch.setattr(main_window_module, "QMessageBox", _SilentBox)
+    added, skipped = w._apply_overlay(
+        "-i(vd)", "v-sweep", "Y1", [w.state.datasets[0], w.state.datasets[1]]
+    )
+    assert (len(added), skipped) == (2, [])
+    qapp.processEvents()
+    return w
+
+
+def _legend_texts(tm):
+    texts = []
+    for _var, item, _axis in tm.traces:
+        label = tm.legend.getLabel(item)
+        texts.append(label.text if label is not None else None)
+    return texts
+
+
+def test_overlay_labels_keep_the_qualifier_without_aliases(
+    qapp, tmp_path, monkeypatch
+):
+    w = _overlay_window(qapp, tmp_path, monkeypatch)
+    try:
+        texts = _legend_texts(w.trace_manager)
+        assert all(" · " in text for text in texts), texts
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_alias_replaces_the_qualifier_in_the_legend(qapp, tmp_path, monkeypatch):
+    w = _overlay_window(qapp, tmp_path, monkeypatch)
+    try:
+        datasets = list(w.state.datasets)
+        assert w._set_trace_properties(
+            name="-i(vd)", alias="Low", dataset=datasets[0].key
+        )
+        assert w._set_trace_properties(
+            name="-i(vd)", alias="High", dataset=datasets[1].key
+        )
+        qapp.processEvents()
+        assert _legend_texts(w.trace_manager) == ["Low @ Y1", "High @ Y1"]
+    finally:
+        w.close()
+        w.deleteLater()
+
+
 def test_digital_recreate_after_alias(window, app):
     _apply_dialog(window, app, "Digital")
     tm = window.trace_manager
