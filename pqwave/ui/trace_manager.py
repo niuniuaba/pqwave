@@ -736,7 +736,10 @@ class TraceManager(QtCore.QObject):
         Shared by ``_refresh_legend`` and ``update_legend_cursor_values`` so a
         cursor update cannot drop the dataset qualifier or the type suffix.
         """
-        name = f"{trace.expression}{self._legend_qualifier(trace, group)}"
+        # ``name`` is the display name: it starts as the expression and is
+        # replaced by a user alias.  Grouping below stays keyed on
+        # ``expression``, which remains the data identity.
+        name = f"{trace.name}{self._legend_qualifier(trace, group)}"
         if trace.trace_type == 'digital':
             name += " [D]"
         elif trace.trace_type == 'bus':
@@ -1406,8 +1409,9 @@ class TraceManager(QtCore.QObject):
         for i, trace in enumerate(self.state_traces):
             if dataset_key is not None and trace.dataset_key != dataset_key:
                 continue
-            # Compare trace name (expression) with var
-            if trace.name == var:
+            # Compare the source expression with var.  ``trace.name`` may be a
+            # user alias and must not be used as the identity here.
+            if trace.expression == var:
                 state_trace_idx = i
                 break
             # Also compare with cleaned version
@@ -2298,7 +2302,16 @@ class TraceManager(QtCore.QObject):
         if old_item.scene() is not None:
             old_item.scene().removeItem(old_item)
 
-        trace = next((t for t in self.state_traces if t.name == var), None)
+        trace = (
+            self.state_traces[trace_idx]
+            if trace_idx < len(self.state_traces)
+            and self.state_traces[trace_idx].expression == var
+            else None
+        )
+        if trace is None:
+            trace = next(
+                (t for t in self.state_traces if t.expression == var), None
+            )
         if trace is None:
             self.logger.warning(
                 f"recreate_trace_plot_item: trace '{var}' not found in state; "
@@ -2320,7 +2333,16 @@ class TraceManager(QtCore.QObject):
     def recreate_all_digital(self) -> None:
         """Recreate all digital and bus trace plot items (e.g., after height change)."""
         for i, (var, old_item, y_axis) in enumerate(self.traces):
-            t = next((s for s in self.state_traces if s.name == var), None)
+            t = (
+                self.state_traces[i]
+                if i < len(self.state_traces)
+                and self.state_traces[i].expression == var
+                else None
+            )
+            if t is None:
+                t = next(
+                    (s for s in self.state_traces if s.expression == var), None
+                )
             if t is None or t.trace_type not in ('digital', 'bus'):
                 continue
             vb = old_item.getViewBox()

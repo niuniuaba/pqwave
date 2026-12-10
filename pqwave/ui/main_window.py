@@ -4669,10 +4669,13 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout()
 
-        # Create list widget for traces
+        # Create list widget for traces.  Show the display name (alias when
+        # one is set), not the source expression the tuple stores.
         list_widget = QListWidget()
         for i, (var, plot_item, y_axis) in enumerate(traces):
-            list_widget.addItem(f"{i+1}. {var} @ {y_axis}")
+            trace_obj = self._state_trace_for_row(i)
+            label = trace_obj.name if trace_obj else var
+            list_widget.addItem(f"{i+1}. {label} @ {y_axis}")
 
         layout.addWidget(list_widget)
 
@@ -4761,13 +4764,29 @@ class MainWindow(QMainWindow):
 
         dialog.show()
 
+    def _state_trace_for_row(self, row):
+        """Return the model Trace shown at *row* of the property dialog.
+
+        ``TraceManager.traces`` stores the source expression in its first
+        slot, while the model's ``name`` may have been replaced by an alias.
+        Match on the expression, preferring the same index when it lines up.
+        """
+        tm = self.trace_manager
+        if not (0 <= row < len(tm.traces)):
+            return None
+        var = tm.traces[row][0]
+        if row < len(tm.state_traces) and tm.state_traces[row].expression == var:
+            return tm.state_traces[row]
+        return next((t for t in tm.state_traces if t.expression == var), None)
+
     def _update_trace_properties(self, row, list_widget):
         """Update trace properties fields with current trace values"""
         dialog = self._trace_props_dialog
         if 0 <= row < len(self.trace_manager.traces):
             var, plot_item, y_axis = self.trace_manager.traces[row]
-            # Update alias field
-            dialog.alias_edit.setText(var)
+            trace_obj = self._state_trace_for_row(row)
+            # Update alias field with the display name (alias when set)
+            dialog.alias_edit.setText(trace_obj.name if trace_obj else var)
 
             # Update color combo
             current_color = plot_item.opts["pen"].color()
@@ -4797,12 +4816,6 @@ class MainWindow(QMainWindow):
             dialog.width_combo.setCurrentIndex(width_index)
 
             # Update height combo (for digital/bus traces)
-            # Find trace object to get current height
-            trace_obj = None
-            for t in self.state.traces:
-                if t.name == var:
-                    trace_obj = t
-                    break
             if trace_obj and trace_obj.trace_type in ("digital", "bus"):
                 h = trace_obj.metadata.get("digital_height", 1.0)
                 for i in range(dialog.height_combo.count()):
@@ -4823,15 +4836,16 @@ class MainWindow(QMainWindow):
             new_width = dialog.width_combo.currentData()
             new_height = dialog.height_combo.currentData()
 
-            # Find matching Trace object in state
-            trace_obj = None
-            for trace in self.state.traces:
-                if trace.name == var:
-                    trace_obj = trace
-                    break
+            # Find matching Trace object in state by source expression.
+            # The model's ``name`` may already be an alias, so matching on
+            # name breaks every edit after the first rename.
+            trace_obj = self._state_trace_for_row(row)
 
-            # Update alias if provided
-            if new_alias and new_alias != var:
+            # Update alias if provided.  Compare against the current display
+            # name so re-applying the same alias is a no-op and typing the
+            # expression clears an alias.
+            current_name = trace_obj.name if trace_obj else var
+            if new_alias and new_alias != current_name:
                 # Update plot item name (legend)
                 plot_item.opts["name"] = new_alias
                 # Update Trace object name if found
@@ -4926,7 +4940,7 @@ class MainWindow(QMainWindow):
             trace_obj = next(
                 (
                     t
-                    for t in self.state.traces
+                    for t in tm.state_traces
                     if t.name == name
                     and (dataset is None or t.dataset_key == dataset)
                 ),
@@ -4947,18 +4961,31 @@ class MainWindow(QMainWindow):
         var, plot_item, y_axis = tm.traces[row]
 
         if trace_obj is None:
-            trace_obj = next(
-                (
-                    t
-                    for t in self.state.traces
-                    if t.name == var
-                    and (dataset is None or t.dataset_key == dataset)
-                ),
-                None,
-            )
+            # ``var`` is the source expression; the model's name may already
+            # be an alias, so it cannot be used as the lookup key here.
+            # Prefer the state trace at the same index, which keeps overlay
+            # traces (same expression, different datasets) apart.
+            aligned = tm.state_traces[row] if row < len(tm.state_traces) else None
+            if (
+                aligned is not None
+                and aligned.expression == var
+                and (dataset is None or aligned.dataset_key == dataset)
+            ):
+                trace_obj = aligned
+            else:
+                trace_obj = next(
+                    (
+                        t
+                        for t in tm.state_traces
+                        if t.expression == var
+                        and (dataset is None or t.dataset_key == dataset)
+                    ),
+                    None,
+                )
         bus_bot = trace_obj.metadata.get("_bus_bot_item") if trace_obj else None
 
-        if alias is not None and alias != var:
+        current_name = trace_obj.name if trace_obj else var
+        if alias is not None and alias != current_name:
             plot_item.opts["name"] = alias
             # Keep original expression in tm.traces for name-based lookups
             if trace_obj:
