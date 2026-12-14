@@ -55,6 +55,7 @@ def test_set_trace_forwards_dataset_key(tmp_path):
                 "width": 3,
                 "color": None,
                 "alias": None,
+                "style": None,
                 "dataset": "s1#1.0",
             },
         )

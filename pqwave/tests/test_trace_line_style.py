@@ -12,11 +12,44 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import numpy as np  # noqa: E402
-from PyQt6.QtCore import Qt  # noqa: E402
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from pqwave.models.trace import Trace  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from pqwave.models.trace import AxisAssignment, Trace  # noqa: E402
+from pqwave.templates.manager import TemplateManager  # noqa: E402
+from pqwave.ui.main_window import MainWindow  # noqa: E402
 from pqwave.ui.trace_style import LINE_STYLES, pen_style, trace_pen  # noqa: E402
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_FIXTURE = os.path.join(_ROOT, "tests", "bridge.raw")
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication(sys.argv)
+
+
+@pytest.fixture()
+def window(app):
+    """MainWindow with one trace plotted and the raw file actually loaded."""
+    assert os.path.exists(_FIXTURE), f"missing fixture file {_FIXTURE}"
+    w = MainWindow(_FIXTURE)
+    # Construction only schedules the load on a QTimer; run it directly.
+    w._load_initial_files()
+    w.show()
+    app.processEvents()
+    if not w.trace_manager.traces:
+        assert w.trace_manager.add_trace(
+            "v(ac_p)", w.state.current_x_var, AxisAssignment.Y1
+        ), "could not add a trace to the freshly loaded file"
+    app.processEvents()
+    yield w
+    w.close()
+    app.processEvents()
 
 
 def _trace(**kw):
@@ -60,3 +93,32 @@ def test_trace_pen_carries_colour_width_and_style():
     assert pen.style() == Qt.PenStyle.DashDotLine
     assert pen.width() == 3
     assert pen.color().getRgb()[:3] == (255, 0, 0)
+
+
+def test_set_trace_properties_applies_style(window, app):
+    assert window._set_trace_properties("v(ac_p)", style="dot")
+    _var, item, _axis = window.trace_manager.traces[0]
+    assert item.opts["pen"].style() == Qt.PenStyle.DotLine
+    assert window._state_trace_for_row(0).line_style == "dot"
+
+
+def test_set_trace_properties_rejects_unknown_style(window, app):
+    with pytest.raises(ValueError, match="solid"):
+        window._set_trace_properties("v(ac_p)", style="wavy")
+
+
+def test_template_round_trips_line_style(window, app, tmp_path, monkeypatch):
+    mgr = TemplateManager(str(tmp_path))
+    monkeypatch.setattr(
+        type(window.session_api), "_template_manager", lambda self: mgr
+    )
+
+    window._set_trace_properties("v(ac_p)", style="dashdot")
+    assert window.session_api.save_template("ls_test")["success"]
+    # The saved recipe carries the style, not just the colour.
+    assert mgr.load("ls_test")["trace_expressions"][0]["line_style"] == "dashdot"
+
+    window._set_trace_properties("v(ac_p)", style="solid")
+    window.session_api.load_template("ls_test")
+    app.processEvents()
+    assert any(t.line_style == "dashdot" for t in window.state.traces)

@@ -60,7 +60,7 @@ from pqwave.ui.overlay_dialog import OverlayDialog
 from pqwave.ui.mc_control_bar import MCControlBar
 from pqwave.ui.plot_widget import PlotWidget
 from pqwave.ui.trace_manager import TraceManager
-from pqwave.ui.trace_style import trace_pen
+from pqwave.ui.trace_style import LINE_STYLES, pen_style, trace_pen
 from pqwave.ui.settings_widget import SettingsWidget
 from pqwave.ui.axis_manager import AxisManager
 from pqwave.ui.panel_grid import PanelGrid
@@ -715,6 +715,7 @@ class MainWindow(QMainWindow):
                 width=kwargs.get("width"),
                 color=kwargs.get("color"),
                 alias=kwargs.get("alias"),
+                style=kwargs.get("style"),
                 dataset=kwargs.get("dataset"),
             )
 
@@ -4909,6 +4910,7 @@ class MainWindow(QMainWindow):
         width: int = None,
         color: tuple = None,
         alias: str = None,
+        style: str = None,
         dataset: str | None = None,
     ) -> bool:
         """Set trace properties by name. Returns True if trace was found.
@@ -5008,6 +5010,29 @@ class MainWindow(QMainWindow):
                 bus_bot.setPen(new_pen)
             if trace_obj:
                 trace_obj.color = color
+
+        if style is not None:
+            token = style.lower()
+            if token not in {t for t, _label, _pen in LINE_STYLES}:
+                raise ValueError(
+                    f"unknown line style {style!r}; valid: "
+                    + ", ".join(t for t, _label, _pen in LINE_STYLES)
+                )
+            if trace_obj:
+                trace_obj.line_style = token
+                new_pen = trace_pen(trace_obj)
+            else:
+                pen = plot_item.opts["pen"]
+                new_pen = pg.mkPen(
+                    color=pen.color(), width=pen.width(), style=pen_style(token)
+                )
+            if hasattr(plot_item, "setPen"):
+                plot_item.setPen(new_pen)
+            else:
+                plot_item.opts["pen"] = new_pen
+                plot_item.update()
+            if bus_bot is not None:
+                bus_bot.setPen(new_pen)
 
         # Apply width BEFORE height (height may trigger recreate_all_digital
         # which reads trace_obj.line_width)

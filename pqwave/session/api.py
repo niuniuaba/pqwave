@@ -1966,6 +1966,7 @@ class SessionAPI:
                     "expr": t.expression or t.name,
                     "axis": t.y_axis.value,
                     "color": list(t.color),
+                    "line_style": t.line_style,
                 }
                 for t in self._state.traces
                 if t.visible
@@ -2036,6 +2037,17 @@ class SessionAPI:
                 # In GUI mode, also update the plot item pen through mutation
                 if self._on_mutation:
                     self._on_mutation("set_trace", name=te["expr"], color=color_tuple)
+
+            # Restore saved line style
+            style = te.get("line_style")
+            if style:
+                for t in reversed(self._state.traces):
+                    expr = te["expr"]
+                    if t.expression == expr or t.name == expr:
+                        t.line_style = style
+                        break
+                if self._on_mutation:
+                    self._on_mutation("set_trace", name=te["expr"], style=style)
 
         # Apply display
         if config.get("display", {}).get("title"):
@@ -2243,10 +2255,12 @@ class SessionAPI:
         width: int = None,
         color: tuple = None,
         alias: str = None,
+        style: str = None,
         dataset=None,
     ) -> dict:
         """Set properties of an existing trace by name.
 
+        ``style`` is a line-style token (solid, dash, dot, dashdot, dashdotdot).
         ``dataset`` optionally restricts the match to one dataset (a key or a
         global index) when the same expression is plotted in several datasets.
         """
@@ -2260,6 +2274,7 @@ class SessionAPI:
                 width=width,
                 color=color,
                 alias=alias,
+                style=style,
             )
             if key is not None:
                 kwargs["dataset"] = key
@@ -2270,6 +2285,7 @@ class SessionAPI:
             "width": width,
             "color": color,
             "alias": alias,
+            "style": style,
         }
         if key is not None:
             result["dataset"] = key
@@ -3073,8 +3089,10 @@ def _cmd_close_panel(session: SessionAPI):
 
 @api_command(
     "set_trace",
-    "set_trace(name, height=None, width=None, color=None, alias=None, dataset=None)",
-    "Set trace properties: height, line width, color, alias",
+    "set_trace(name, height=None, width=None, color=None, alias=None, "
+    "style=None, dataset=None)",
+    "Set trace properties: height, line width, color, alias, line style "
+    "(solid/dash/dot/dashdot/dashdotdot)",
 )
 def _cmd_set_trace(
     session: SessionAPI,
@@ -3083,10 +3101,17 @@ def _cmd_set_trace(
     width: int = None,
     color=None,
     alias: str = None,
+    style: str = None,
     dataset=None,
 ):
     return session.set_trace(
-        name, height=height, width=width, color=color, alias=alias, dataset=dataset
+        name,
+        height=height,
+        width=width,
+        color=color,
+        alias=alias,
+        style=style,
+        dataset=dataset,
     )
 
 
