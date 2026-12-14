@@ -59,6 +59,7 @@ class Trace:
     y_axis: AxisAssignment = AxisAssignment.Y1
     color: Tuple[int, int, int] = (0, 0, 255)  # Blue
     line_width: float = 2.0
+    line_style: str = "solid"
     visible: bool = True
     dataset_idx: int = 0
     dataset_key: str = ""
@@ -130,6 +131,7 @@ class Trace:
             'y_axis': self.y_axis.value,
             'color': self.color,
             'line_width': self.line_width,
+            'line_style': self.line_style,
             'visible': self.visible,
             'selected': self.selected,
             'dataset_idx': self.dataset_idx,
@@ -150,6 +152,7 @@ class Trace:
             'y_axis': self.y_axis.value,
             'color': self.color,
             'line_width': self.line_width,
+            'line_style': self.line_style,
             'visible': self.visible,
             'selected': self.selected,
             'dataset_idx': self.dataset_idx,
@@ -168,6 +171,7 @@ class Trace:
             y_axis=AxisAssignment(data['y_axis']),
             color=tuple(data['color']),
             line_width=data['line_width'],
+            line_style=data.get('line_style', "solid"),
             visible=data['visible'],
             dataset_idx=data['dataset_idx'],
             dataset_key=data.get('dataset_key', ""),
@@ -188,6 +192,7 @@ class Trace:
             y_axis=AxisAssignment(data['y_axis']),
             color=tuple(data['color']),
             line_width=data['line_width'],
+            line_style=data.get('line_style', "solid"),
             visible=data['visible'],
             dataset_idx=data['dataset_idx'],
             dataset_key=data.get('dataset_key', ""),
