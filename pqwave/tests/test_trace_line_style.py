@@ -183,3 +183,10 @@ def test_colour_change_keeps_the_chosen_style(window, app):
     _var, item, _axis = window.trace_manager.traces[0]
     assert item.opts["pen"].style() == Qt.PenStyle.DashDotLine
     assert item.opts["pen"].color().getRgb() == _GREEN_RGB
+
+
+def test_export_linestyle_covers_every_token():
+    from pqwave.session.api import _MPL_LINESTYLE
+
+    assert set(_MPL_LINESTYLE) == {token for token, _l, _s in LINE_STYLES}
+    assert _MPL_LINESTYLE["dot"] == ":"

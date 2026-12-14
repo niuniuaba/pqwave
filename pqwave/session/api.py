@@ -91,6 +91,17 @@ def _kicad_bridge_status(bridge, sent: bool, ok_detail: str) -> dict:
 # choices offered by ui/mc_control_bar.py.
 MC_DISPLAY_MODES = ("spaghetti", "envelope", "single")
 
+#: Trace line-style token (``Trace.line_style``) → matplotlib linestyle.
+#: Kept here rather than imported from ``pqwave.ui.trace_style`` because the
+#: session layer is Qt-free.
+_MPL_LINESTYLE = {
+    "solid": "-",
+    "dash": "--",
+    "dot": ":",
+    "dashdot": "-.",
+    "dashdotdot": (0, (3, 1, 1, 1, 1, 1)),
+}
+
 
 def get_command_registry() -> dict[str, dict]:
     """Return the full command registry (for REPL/AI discovery)."""
@@ -2407,6 +2418,7 @@ class SessionAPI:
                 trace.y_data,
                 color=f"#{r:02x}{g:02x}{b:02x}",
                 linewidth=trace.line_width,
+                linestyle=_MPL_LINESTYLE.get(trace.line_style, "-"),
                 label=trace.name,
             )
 
@@ -2418,6 +2430,7 @@ class SessionAPI:
                 trace.y_data,
                 color=c,
                 linewidth=trace.line_width,
+                linestyle=_MPL_LINESTYLE.get(trace.line_style, "-"),
                 label=trace.name,
             )
 
