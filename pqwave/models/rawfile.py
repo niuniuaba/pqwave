@@ -403,7 +403,12 @@ def detect_naming_pattern(trace_names: list) -> dict:
 
 
 class RawFile:
-    """Parse NGSPICE raw files using spicelib"""
+    """Parse a waveform source into pqwave dataset dictionaries.
+
+    SPICE raw files (.raw/.qraw) are parsed with spicelib; tabular CSV
+    curves are parsed by pqwave.models.csvfile.  Both produce the same
+    dataset shape, so callers do not branch on the source format.
+    """
     def __init__(self, filename, source_id=None):
         self.filename = filename
         self.source_id = source_id or uuid.uuid4().hex
@@ -417,8 +422,11 @@ class RawFile:
         self._step_count = 0
         self._step_param_names: list = []
         self._step_param_values: dict = {}
-        self.parse()
-        self._extract_step_info()
+        if str(filename).lower().endswith(".csv"):
+            self._parse_csv()
+        else:
+            self.parse()
+            self._extract_step_info()
 
     def __del__(self):
         """Clean up temporary files (preprocessed file and memmap backing store).
@@ -444,6 +452,19 @@ class RawFile:
         except (AttributeError, TypeError):
             # Interpreter shutdown: modules are being torn down
             pass
+
+    def _parse_csv(self):
+        """Load a tabular CSV curve as a single dataset.
+
+        CSV files need no SPICE header or spicelib; the loader builds the
+        same dataset dictionary shape RawFile.parse() produces, so every
+        downstream consumer treats both sources identically.
+        """
+        from .csvfile import load_csv
+
+        self.datasets = load_csv(self.filename, source_id=self.source_id)
+        self.detected_format = "csv"
+        logger.info(f"Loaded CSV dataset: {self.filename}")
 
     def _extract_spicelib_step_info(self):
         """Extract step metadata from spicelib plots before raw_data is released.

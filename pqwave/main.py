@@ -650,7 +650,7 @@ def main():
     parser.add_argument(
         "files",
         nargs="*",  # Zero or more positional arguments
-        help="Files to open (.raw, .vcd, .json for project)",
+        help="Files to open (.raw, .vcd, .csv, .json for project)",
     )
     parser.add_argument(
         "--extract",
@@ -886,9 +886,9 @@ def main():
     json_files = [f for f in args.files if f.lower().endswith(".json")]
     other_files = [f for f in args.files if not f.lower().endswith(".json")]
     if json_files and other_files:
-        logger.error("Cannot mix .json project file with .raw/.vcd files")
+        logger.error("Cannot mix .json project file with .raw/.vcd/.csv files")
         print(
-            "Error: Cannot open .json project file together with .raw/.vcd files.",
+            "Error: Cannot open .json project file together with .raw/.vcd/.csv files.",
             file=sys.stderr,
         )
         return 1

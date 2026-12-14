@@ -1163,8 +1163,13 @@ class SessionAPI:
             self._state.current_dataset_idx = len(self._state.datasets) - 1
 
         ds = self._state.current_dataset
+        is_csv = path.lower().endswith(".csv")
+        if is_csv and ds is not None:
+            names = ds.get_variable_names()
+            if names:
+                self._state.current_x_var = names[0]
         return {
-            "file_type": "raw",
+            "file_type": "csv" if is_csv else "raw",
             "n_points": ds.n_points if ds else 0,
             "n_variables": ds.n_variables if ds else 0,
             "signals": list(dict.fromkeys(signals)),

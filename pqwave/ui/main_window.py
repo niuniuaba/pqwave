@@ -4097,9 +4097,12 @@ class MainWindow(QMainWindow):
     # Menu callbacks
 
     def open_file(self):
-        """Open supported files (.raw, .vcd) — appends to current session."""
+        """Open supported files (.raw, .vcd, .csv) — appends to current session."""
         filename, _ = QFileDialog.getOpenFileName(
-            self, "Open File", "", "Supported Files (*.raw *.vcd *.json);;All Files (*)"
+            self,
+            "Open File",
+            "",
+            "Supported Files (*.raw *.vcd *.csv *.json);;All Files (*)",
         )
         if not filename:
             return
@@ -5536,7 +5539,9 @@ class MainWindow(QMainWindow):
             if source is None:
                 source = SourceFile(
                     path=abs_path,
-                    file_type="raw",
+                    file_type=(
+                        "csv" if abs_path.lower().endswith(".csv") else "raw"
+                    ),
                     id=source_id or uuid.uuid4().hex,
                 )
                 self.state.source_files.append(source)
@@ -5796,6 +5801,17 @@ class MainWindow(QMainWindow):
             return
         ds = self.state.datasets[index]
         self.state.set_current_dataset(index)
+        # A dataset from another source may not carry the current X variable
+        # (e.g. a CSV curve opened after a raw sweep). Fall back to its first
+        # variable rather than leaving an X name that cannot resolve.
+        if (
+            self.state.current_x_var
+            and ds.get_variable(self.state.current_x_var) is None
+        ):
+            names = ds.get_variable_names()
+            if names:
+                self.state.current_x_var = names[0]
+                self.axis_manager.set_axis_label(AxisId.X, names[0])
         self._bind_active_dataset()
         self._update_variable_combo()
         self._update_var_tree()
