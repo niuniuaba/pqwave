@@ -129,6 +129,27 @@ def test_set_trace_properties_rejects_unknown_style(window, app):
         window._set_trace_properties("v(ac_p)", style="wavy")
 
 
+def test_set_trace_properties_width_keeps_the_chosen_style(window, app):
+    window._set_trace_properties("v(ac_p)", style="dash", width=3)
+    _var, item, _axis = window.trace_manager.traces[0]
+    assert item.opts["pen"].style() == Qt.PenStyle.DashLine
+    assert item.opts["pen"].width() == 3
+
+
+def test_set_trace_properties_colour_keeps_the_chosen_style(window, app):
+    window._set_trace_properties("v(ac_p)", style="dot", color=(255, 0, 0))
+    _var, item, _axis = window.trace_manager.traces[0]
+    assert item.opts["pen"].style() == Qt.PenStyle.DotLine
+    assert item.opts["pen"].color().getRgb()[:3] == (255, 0, 0)
+
+
+def test_set_trace_properties_colour_alone_keeps_the_chosen_style(window, app):
+    window._set_trace_properties("v(ac_p)", style="dashdot")
+    window._set_trace_properties("v(ac_p)", color=(255, 0, 0))
+    _var, item, _axis = window.trace_manager.traces[0]
+    assert item.opts["pen"].style() == Qt.PenStyle.DashDotLine
+
+
 def test_template_round_trips_line_style(window, app, tmp_path, monkeypatch):
     mgr = TemplateManager(str(tmp_path))
     monkeypatch.setattr(

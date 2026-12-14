@@ -5036,9 +5036,15 @@ class MainWindow(QMainWindow):
                 trace_obj.name = alias
 
         if color is not None:
-            qcolor = QColor(*color)
-            pen = plot_item.opts["pen"]
-            new_pen = pg.mkPen(color=qcolor, width=pen.width())
+            if trace_obj:
+                trace_obj.color = color
+                new_pen = trace_pen(trace_obj)
+            else:
+                pen = plot_item.opts["pen"]
+                # Carry the current style: a colour edit must not reset a dash.
+                new_pen = pg.mkPen(
+                    color=QColor(*color), width=pen.width(), style=pen.style()
+                )
             if hasattr(plot_item, "setPen"):
                 plot_item.setPen(new_pen)
             else:
@@ -5046,8 +5052,6 @@ class MainWindow(QMainWindow):
                 plot_item.update()
             if bus_bot is not None:
                 bus_bot.setPen(new_pen)
-            if trace_obj:
-                trace_obj.color = color
 
         if style is not None:
             token = style.lower()
@@ -5075,8 +5079,14 @@ class MainWindow(QMainWindow):
         # Apply width BEFORE height (height may trigger recreate_all_digital
         # which reads trace_obj.line_width)
         if width is not None:
-            pen = plot_item.opts["pen"]
-            new_pen = pg.mkPen(color=pen.color(), width=width)
+            if trace_obj:
+                trace_obj.line_width = width
+                new_pen = trace_pen(trace_obj)
+            else:
+                pen = plot_item.opts["pen"]
+                new_pen = pg.mkPen(
+                    color=pen.color(), width=width, style=pen.style()
+                )
             if hasattr(plot_item, "setPen"):
                 plot_item.setPen(new_pen)
             else:
@@ -5084,8 +5094,6 @@ class MainWindow(QMainWindow):
                 plot_item.update()
             if bus_bot is not None:
                 bus_bot.setPen(new_pen)
-            if trace_obj:
-                trace_obj.line_width = width
 
         if (
             height is not None
