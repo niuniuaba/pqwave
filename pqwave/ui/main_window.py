@@ -4646,7 +4646,7 @@ class MainWindow(QMainWindow):
         )
 
     def edit_trace_properties(self):
-        """Edit trace properties (alias, color, line width)"""
+        """Edit trace properties (alias, color, line width, line style)"""
         logger.debug(
             f"edit_trace_properties called, traces count: {len(self.trace_manager.traces)}"
         )
@@ -4738,6 +4738,16 @@ class MainWindow(QMainWindow):
         width_layout.addWidget(dialog.width_combo)
         layout.addLayout(width_layout)
 
+        # Create line style combo
+        style_layout = QHBoxLayout()
+        style_label = QLabel("Line style:")
+        dialog.style_combo = QComboBox()
+        for token, label, _pen_style_value in LINE_STYLES:
+            dialog.style_combo.addItem(label, token)
+        style_layout.addWidget(style_label)
+        style_layout.addWidget(dialog.style_combo)
+        layout.addLayout(style_layout)
+
         # Connect list selection change to update all fields
         list_widget.currentRowChanged.connect(
             lambda row, lw=list_widget: self._update_trace_properties(row, lw)
@@ -4820,6 +4830,23 @@ class MainWindow(QMainWindow):
                     break
             dialog.width_combo.setCurrentIndex(width_index)
 
+            # Update line style combo: prefer the model token, fall back to
+            # the style the plot item is actually drawn with.
+            if trace_obj:
+                style_index = dialog.style_combo.findData(trace_obj.line_style)
+            else:
+                style_index = next(
+                    (
+                        i
+                        for i in range(dialog.style_combo.count())
+                        if pen_style(dialog.style_combo.itemData(i))
+                        == plot_item.opts["pen"].style()
+                    ),
+                    0,
+                )
+            if style_index >= 0:
+                dialog.style_combo.setCurrentIndex(style_index)
+
             # Update height combo (for digital/bus traces)
             if trace_obj and trace_obj.trace_type in ("digital", "bus"):
                 h = trace_obj.metadata.get("digital_height", 1.0)
@@ -4829,7 +4856,7 @@ class MainWindow(QMainWindow):
                         break
 
     def _apply_trace_properties(self, row, list_widget):
-        """Apply trace properties (alias, color, line width)"""
+        """Apply trace properties (alias, color, line width, line style)"""
         dialog = self._trace_props_dialog
 
         if 0 <= row < len(self.trace_manager.traces):
@@ -4860,26 +4887,39 @@ class MainWindow(QMainWindow):
                 list_widget.item(row).setText(f"{row+1}. {new_alias} @ {y_axis}")
 
             # Bus traces have a second (bottom) line that must mirror
-            # the primary line's colour and width.
+            # the primary line's colour, width and style.
             bus_bot = trace_obj.metadata.get("_bus_bot_item") if trace_obj else None
 
-            if new_color is not None:
-                qcolor = QColor(*new_color)
-                pen = plot_item.opts["pen"]
-                new_pen = pg.mkPen(color=qcolor, width=pen.width())
-                if hasattr(plot_item, "setPen"):
-                    plot_item.setPen(new_pen)
-                else:
-                    plot_item.opts["pen"] = new_pen
-                    plot_item.update()
-                if bus_bot is not None:
-                    bus_bot.setPen(new_pen)
-                if trace_obj:
-                    trace_obj.color = new_color
+            new_style = dialog.style_combo.currentData()
+            current_pen = plot_item.opts["pen"]
+            style_changed = (
+                new_style is not None
+                and pen_style(new_style) != current_pen.style()
+            )
 
-            if new_width:
-                pen = plot_item.opts["pen"]
-                new_pen = pg.mkPen(color=pen.color(), width=new_width)
+            # Update the model first, then rebuild one pen from all three
+            # fields so a colour edit cannot silently reset the style.
+            if trace_obj:
+                if new_color is not None:
+                    trace_obj.color = new_color
+                if new_width:
+                    trace_obj.line_width = new_width
+                if new_style is not None:
+                    trace_obj.line_style = new_style
+
+            if new_color is not None or new_width or style_changed:
+                if trace_obj:
+                    new_pen = trace_pen(trace_obj)
+                else:
+                    new_pen = pg.mkPen(
+                        color=(
+                            QColor(*new_color)
+                            if new_color is not None
+                            else current_pen.color()
+                        ),
+                        width=new_width if new_width else current_pen.width(),
+                        style=pen_style(new_style) if new_style else current_pen.style(),
+                    )
                 if hasattr(plot_item, "setPen"):
                     plot_item.setPen(new_pen)
                 else:
@@ -4887,8 +4927,6 @@ class MainWindow(QMainWindow):
                     plot_item.update()
                 if bus_bot is not None:
                     bus_bot.setPen(new_pen)
-                if trace_obj:
-                    trace_obj.line_width = new_width
 
             # Apply trace height (digital/bus only) — triggers full redraw
             if (

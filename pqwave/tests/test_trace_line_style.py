@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 from PyQt6.QtCore import Qt  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 from pqwave.models.trace import AxisAssignment, Trace  # noqa: E402
 from pqwave.templates.manager import TemplateManager  # noqa: E402
@@ -26,6 +26,10 @@ from pqwave.ui.trace_style import LINE_STYLES, pen_style, trace_pen  # noqa: E40
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _FIXTURE = os.path.join(_ROOT, "tests", "bridge.raw")
+
+# Index 0 is "Default (auto)", 1 is red, 2 is green.
+_GREEN = 2
+_GREEN_RGB = (0, 255, 0, 255)
 
 
 @pytest.fixture(scope="module")
@@ -50,6 +54,24 @@ def window(app):
     yield w
     w.close()
     app.processEvents()
+
+
+def open_dialog(window, app):
+    """Open the trace-property dialog (it is shown non-blocking) and return it."""
+    window.edit_trace_properties()
+    app.processEvents()
+    dialog = window._trace_props_dialog
+    assert dialog is not None and dialog.isVisible(), "dialog did not open"
+    return dialog
+
+
+def button(dialog, text):
+    for btn in dialog.findChildren(QPushButton):
+        if btn.text() == text:
+            return btn
+    raise AssertionError(
+        f"no {text!r} button in {[b.text() for b in dialog.findChildren(QPushButton)]}"
+    )
 
 
 def _trace(**kw):
@@ -122,3 +144,42 @@ def test_template_round_trips_line_style(window, app, tmp_path, monkeypatch):
     window.session_api.load_template("ls_test")
     app.processEvents()
     assert any(t.line_style == "dashdot" for t in window.state.traces)
+
+
+@pytest.mark.parametrize(
+    "style_label,expected_style,expected_token",
+    [
+        ("Solid", Qt.PenStyle.SolidLine, "solid"),
+        ("Dash", Qt.PenStyle.DashLine, "dash"),
+        ("Dot", Qt.PenStyle.DotLine, "dot"),
+        ("Dash-dot", Qt.PenStyle.DashDotLine, "dashdot"),
+        ("Dash-dot-dot", Qt.PenStyle.DashDotDotLine, "dashdotdot"),
+    ],
+)
+def test_dialog_applies_line_style(
+    window, app, style_label, expected_style, expected_token
+):
+    _var, item, _axis = window.trace_manager.traces[0]
+    dialog = open_dialog(window, app)
+    dialog.style_combo.setCurrentIndex(dialog.style_combo.findText(style_label))
+    button(dialog, "Apply").click()
+    app.processEvents()
+    assert item.opts["pen"].style() == expected_style
+    assert window._state_trace_for_row(0).line_style == expected_token
+
+
+def test_dialog_shows_the_current_style(window, app):
+    window._set_trace_properties("v(ac_p)", style="dot")
+    dialog = open_dialog(window, app)
+    assert dialog.style_combo.currentData() == "dot"
+
+
+def test_colour_change_keeps_the_chosen_style(window, app):
+    window._set_trace_properties("v(ac_p)", style="dashdot")
+    dialog = open_dialog(window, app)
+    dialog.color_combo.setCurrentIndex(_GREEN)
+    button(dialog, "Apply").click()
+    app.processEvents()
+    _var, item, _axis = window.trace_manager.traces[0]
+    assert item.opts["pen"].style() == Qt.PenStyle.DashDotLine
+    assert item.opts["pen"].color().getRgb() == _GREEN_RGB
