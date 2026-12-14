@@ -60,6 +60,7 @@ from pqwave.ui.overlay_dialog import OverlayDialog
 from pqwave.ui.mc_control_bar import MCControlBar
 from pqwave.ui.plot_widget import PlotWidget
 from pqwave.ui.trace_manager import TraceManager
+from pqwave.ui.trace_style import trace_pen
 from pqwave.ui.settings_widget import SettingsWidget
 from pqwave.ui.axis_manager import AxisManager
 from pqwave.ui.panel_grid import PanelGrid
@@ -6997,6 +6998,7 @@ class MainWindow(QMainWindow):
                 continue
             target.name = saved_t.get("name", expr)
             target.line_width = saved_t.get("line_width", 1.0)
+            target.line_style = saved_t.get("line_style", "solid")
             target.visible = saved_t.get("visible", True)
             target.selected = saved_t.get("selected", False)
 
@@ -7004,7 +7006,7 @@ class MainWindow(QMainWindow):
         for i, (_, plot_item, _y_axis) in enumerate(self.trace_manager.traces):
             if i < len(self.state.traces):
                 st = self.state.traces[i]
-                pen = pg.mkPen(color=st.color, width=st.line_width)
+                pen = trace_pen(st)
                 plot_item.setPen(pen)
                 plot_item.opts["name"] = st.name
 

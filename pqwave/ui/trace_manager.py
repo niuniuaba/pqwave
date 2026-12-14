@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Optional, List, Tuple, Union
 
 from pqwave.ui.trace_analysis_dialog import TraceAnalysisDialog
+from pqwave.ui.trace_style import trace_pen
 
 from pqwave.models.state import ApplicationState
 from pqwave.models.trace import Trace, AxisAssignment, trace_identity
@@ -1855,7 +1856,7 @@ class TraceManager(QtCore.QObject):
             x = np.asarray(trace.x_data, dtype=np.float64)
             y = np.asarray(trace.y_data, dtype=np.float64)
             if len(x) == 0:
-                return _StaticCurveItem([], [], pen=pg.mkPen(color=trace.color, width=trace.line_width))
+                return _StaticCurveItem([], [], pen=trace_pen(trace))
             if len(x) >= 2:
                 x_bounds = np.empty(len(x) + 1, dtype=np.float64)
                 x_bounds[0] = x[0] - (x[1] - x[0]) / 2.0
@@ -1867,7 +1868,7 @@ class TraceManager(QtCore.QObject):
 
         y_vals = y_vals * trace_height + y_off
 
-        pen = pg.mkPen(color=trace.color, width=trace.line_width)
+        pen = trace_pen(trace)
         plot_item = _StaticCurveItem(x_bounds, y_vals, pen=pen, stepMode='center')
         self._add_to_viewbox(plot_item, trace.y_axis)
         self.logger.debug(
@@ -1977,7 +1978,7 @@ class TraceManager(QtCore.QObject):
         x_bot = np.array(bot_t, dtype=np.float64)
         y_bot = np.array(bot_v, dtype=np.float64)
 
-        pen = pg.mkPen(color=trace.color, width=trace.line_width)
+        pen = trace_pen(trace)
         top_item = _StaticCurveItem(x_top, y_top, pen=pen, symbol=None,
                                     skipFiniteCheck=True)
         bot_item = _StaticCurveItem(x_bot, y_bot, pen=pen, symbol=None,
@@ -2078,7 +2079,7 @@ class TraceManager(QtCore.QObject):
             trace.x_data, trace.y_data, self.x_log, y_log, is_fft
         )
 
-        pen = pg.mkPen(color=trace.color, width=trace.line_width)
+        pen = trace_pen(trace)
 
         if strategy.item_type == "PlotDataItem":
             # Tiers 1-2: adaptive resolution via pyqtgraph autoDownsample.
